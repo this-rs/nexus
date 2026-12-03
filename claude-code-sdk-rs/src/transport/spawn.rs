@@ -175,14 +175,28 @@ where
         return;
     };
     cmd.env_clear();
+    let mut saw_path = false;
     for (name, value) in host_env {
         // A name that is not UTF-8 cannot be on the allowlist: drop it.
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if policy.allows(name_str) {
+        if is_path_var(name_str) {
+            // The child gets the same executable search as the Claude Code CLI (see
+            // [`search_dirs`]): a daemon's PATH is `/usr/bin:/bin`, which hides `gh`,
+            // `codex` and the npm-installed tools a login shell sees. The host's own
+            // SPELLING is kept: Windows names it `Path`, and setting `PATH` as well would
+            // write the same variable twice — measured 03/12/2026, that empty second
+            // spelling made the child lose its PATH and the Windows conformance suite fail
+            // with "provider process exited".
+            cmd.env(&name, augmented_path(&value));
+            saw_path = true;
+        } else if policy.allows(name_str) {
             cmd.env(&name, &value);
         }
+    }
+    if !saw_path {
+        cmd.env("PATH", augmented_path(OsStr::new("")));
     }
     if let Some(home) = home {
         cmd.env("HOME", home);
@@ -190,12 +204,110 @@ where
     }
 }
 
+/// Whether `name` is the variable a process searches its programs with.
+///
+/// Case-INSENSITIVE on Windows, which spells it `Path` as often as `PATH`: a strict
+/// comparison missed it there, so the allowlist copied `Path` verbatim and the fallback
+/// added an empty `PATH` — the same variable twice, which is how the child ended up
+/// without a usable PATH.
+fn is_path_var(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("PATH")
+    } else {
+        name == "PATH"
+    }
+}
+
 /// Builds the command every provider adapter starts from: `program` with an
 /// environment reduced by `policy`. Add arguments and explicit variables afterwards.
 pub fn isolated_command(program: impl AsRef<OsStr>, policy: &EnvPolicy) -> Command {
+    let program = resolve_program(program.as_ref(), policy);
     let mut cmd = Command::new(program);
     apply_env_policy(&mut cmd, policy);
     cmd
+}
+
+/// Directories where the tools a user installs by hand or through a package manager
+/// usually live, after the host's own `PATH`. The same places the Claude Code CLI
+/// probes (`find_claude_cli`), plus the bin directory of each installed Node version
+/// (npm-global tools such as `codex`). Only the ones that exist are returned.
+#[cfg(unix)]
+fn standard_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.extend(
+            [
+                ".npm-global/bin",
+                ".local/bin",
+                ".yarn/bin",
+                ".cargo/bin",
+                ".bun/bin",
+                "Library/pnpm",
+            ]
+            .into_iter()
+            .map(|sub| home.join(sub)),
+        );
+        // nvm: every installed Node version may hold a globally installed CLI.
+        if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {
+            let mut bins: Vec<PathBuf> = versions
+                .flatten()
+                .map(|entry| entry.path().join("bin"))
+                .collect();
+            bins.sort();
+            bins.reverse();
+            dirs.extend(bins);
+        }
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+#[cfg(not(unix))]
+fn standard_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The directories a provider program is searched in, in order: the host's `PATH`,
+/// then the usual install places (`standard_dirs`) not already listed. A host `PATH`
+/// wins, as it does for the Claude Code CLI.
+pub fn search_dirs(host_path: &OsStr) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(host_path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    for dir in standard_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// The `PATH` a provider child runs with: [`search_dirs`] joined.
+pub fn augmented_path(host_path: &OsStr) -> std::ffi::OsString {
+    std::env::join_paths(search_dirs(host_path)).unwrap_or_else(|_| host_path.to_owned())
+}
+
+/// The file a bare program name designates, looked up in [`search_dirs`]; an explicit
+/// path (containing a separator) or an unknown name is returned unchanged, so a
+/// missing program still fails at spawn as `NotFound`.
+fn resolve_program(program: &OsStr, policy: &EnvPolicy) -> PathBuf {
+    let given = PathBuf::from(program);
+    if !policy.is_isolated() || given.components().count() != 1 {
+        return given;
+    }
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    find_in(program, &search_dirs(&host_path)).unwrap_or(given)
+}
+
+/// The first directory of `dirs` holding a file called `program`.
+fn find_in(program: &OsStr, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 /// A file holding a secret-bearing configuration, readable by its owner only and
@@ -420,5 +532,113 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         assert!(!dir.exists());
+    }
+
+    /// A fresh directory under the system temp dir, removed by the caller.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nexus-spawn-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_child_path_keeps_the_host_path_first_then_the_standard_tool_dirs() {
+        // Built with `join_paths`, never a literal `:`: the separator of a `PATH` is `;` on
+        // Windows, where `split_paths("/usr/bin:/bin")` yields ONE entry (measured by this
+        // very test failing on windows-latest).
+        let host = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let dirs = search_dirs(&host);
+        assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
+        assert_eq!(dirs[1], PathBuf::from("/bin"));
+        // No entry twice, even when the host already lists a standard dir.
+        let again = search_dirs(&std::env::join_paths(["/usr/local/bin", "/usr/bin"]).unwrap());
+        assert_eq!(
+            again
+                .iter()
+                .filter(|d| **d == Path::new("/usr/local/bin"))
+                .count(),
+            1
+        );
+        let envs = envs_after(&EnvPolicy::allowlist());
+        let child_path = envs.get("PATH").expect("PATH is on the allowlist");
+        assert!(child_path.starts_with("/usr/bin"), "{child_path}");
+    }
+
+    /// Windows spells the variable `Path` as often as `PATH`. MESURÉ le 03/12/2026 : une
+    /// comparaison stricte laissait `Path` recopié tel quel, puis le repli ajoutait un
+    /// `PATH` vide — la MÊME variable écrite deux fois. L'enfant perdait son PATH et la
+    /// conformance Windows tombait sur « provider process exited ».
+    ///
+    /// La branche Windows de ce test ne s'exécute que sur Windows (c'est la CI qui la
+    /// joue, et elle était rouge avant ce correctif).
+    #[test]
+    fn a_host_path_spelled_with_another_case_is_augmented_once_under_its_own_name() {
+        let host = vec![(OsString::from("Path"), OsString::from("/usr/bin"))];
+        let mut cmd = Command::new("/nonexistent/provider");
+        apply_env_policy_from(&mut cmd, &EnvPolicy::allowlist(), host);
+        let envs: Vec<(String, String)> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        if cfg!(windows) {
+            let path_like: Vec<&(String, String)> = envs
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                .collect();
+            assert_eq!(
+                path_like.len(),
+                1,
+                "one PATH-like variable, never two: {envs:?}"
+            );
+            assert_eq!(
+                path_like[0].0, "Path",
+                "the host spelling is kept: {envs:?}"
+            );
+            assert!(path_like[0].1.starts_with("/usr/bin"), "{}", path_like[0].1);
+        } else {
+            // Off Windows, `Path` is an ordinary variable and the child gets the
+            // platform's own `PATH` — exactly one.
+            assert_eq!(
+                envs.iter().filter(|(name, _)| name == "PATH").count(),
+                1,
+                "{envs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_program_name_resolves_on_the_search_path() {
+        let dir = scratch_dir("resolve");
+        let tool = dir.join("nexus-fake-tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        let found = find_in(OsStr::new("nexus-fake-tool"), std::slice::from_ref(&dir));
+        assert_eq!(found.as_deref(), Some(tool.as_path()));
+        let missing = find_in(OsStr::new("nexus-absent"), std::slice::from_ref(&dir));
+        assert_eq!(missing, None);
+        // An explicit path is never searched: it is used as given.
+        let explicit = resolve_program(
+            OsStr::new("/nonexistent/dir/codex"),
+            &EnvPolicy::allowlist(),
+        );
+        assert_eq!(explicit, PathBuf::from("/nonexistent/dir/codex"));
+        // An unknown bare name comes back unchanged: it fails at spawn as NotFound.
+        let unknown = resolve_program(
+            OsStr::new("nexus-no-such-tool-anywhere"),
+            &EnvPolicy::allowlist(),
+        );
+        assert_eq!(unknown, PathBuf::from("nexus-no-such-tool-anywhere"));
+        // Inherit-all is the legacy Claude Code behaviour: no resolution at all.
+        let legacy = resolve_program(
+            OsStr::new("nexus-no-such-tool-anywhere"),
+            &EnvPolicy::InheritAll,
+        );
+        assert_eq!(legacy, PathBuf::from("nexus-no-such-tool-anywhere"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

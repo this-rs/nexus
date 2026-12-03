@@ -133,11 +133,11 @@ impl DefaultTools {
             .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
             .filter(|path| path.is_file());
         let on_path = || {
-            std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|dir| dir.join(&name))
-                    .find(|path| path.is_file())
-            })
+            let host = std::env::var_os("PATH").unwrap_or_default();
+            crate::transport::spawn::search_dirs(&host)
+                .into_iter()
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
         };
         beside.or_else(on_path).map(Self::new)
     }
