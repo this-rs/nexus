@@ -2587,15 +2587,15 @@ async fn hors_tour(ctx: &mut Ctx, prepared: &Prepared) {
                             "`hooks_not_supported` names `{}` although it says the point is served: {data}",
                             point.as_str()
                         )),
-                        Some(limit) => {
-                            if serde_json::from_value::<HookPointLimit>(limit.clone()).is_err() {
-                                ctx.fail(format!(
-                                    "`hooks_not_supported` gives `{}` the unknown limit {limit}",
-                                    point.as_str()
-                                ));
-                            }
+                        Some(limit)
+                            if serde_json::from_value::<HookPointLimit>(limit.clone()).is_err() =>
+                        {
+                            ctx.fail(format!(
+                                "`hooks_not_supported` gives `{}` the unknown limit {limit}",
+                                point.as_str()
+                            ));
                         },
-                        None => {},
+                        Some(_) | None => {},
                     }
                 }
             },

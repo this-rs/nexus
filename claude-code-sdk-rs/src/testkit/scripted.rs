@@ -658,7 +658,7 @@ impl ScriptedProvider {
                     Origin::OutOfBand,
                     AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),
-                        data: hooks_not_supported_data("scripted", &capabilities, &points),
+                        data: hooks_not_supported_data("scripted", capabilities, &points),
                     },
                 );
             }
