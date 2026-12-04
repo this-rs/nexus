@@ -67,6 +67,31 @@ cargo test -p nexus-tools --features test-tools --test server_binary shell_
 cargo test -p nexus-tools --features test-tools --test server_binary an_authorized_but_absent
 ```
 
+## PATH: one launch context, not a second lookup
+
+The SDK captures the launch PATH, including its **absence**, in `LaunchContext`. Program lookup
+and the child's PATH use that same context; an explicit non-empty session PATH wins. Relative
+PATH entries are resolved against the launch working directory, not the service's working
+directory. An explicit executable path remains explicit. This does not grant HOME, SSH, network
+access or any additional environment name. Backend cache/reconfiguration parity is a separate
+consumer change; the SDK context alone does not attest it.
+
+Codex freezes the resolved harness program **once**, before checking its version. The version
+process receives only the closed instance/session environment, never generated MCP credentials
+or the resolved API credential. The app-server receives its authorized MCP environment and API
+credential afterwards, but an MCP PATH override cannot select a different harness executable.
+Freezing a path is not a filesystem inode lock or a guarantee against same-user replacement.
+
+`codex_path_boundary` exercises an actual provider opening and completed turn against
+`fake_codex`: the relative-PATH shim runs once for `--version` and once for `app-server`, while a
+synthetic MCP canary is absent from the first environment and present in the second. It prints
+only variable names. These are fixtures, not a real account or a Windows attestation.
+
+```sh
+cargo test -p nexus-claude --lib transport
+cargo test -p nexus-claude --features provider-codex --test codex_path_boundary
+```
+
 ## Roots: effective paths, without a wider perimeter (HOST-ROOTS)
 
 A session's roots are its working directory and its extra directories. A declared root is often
@@ -98,36 +123,30 @@ already in force (`host_deny_paths`); it is checked **on the effective path**, w
 addition, never relaxed.
 
 **Where it lives.** `agent::roots` (SDK) resolves a session's roots and is called by the Codex
-adapter before any process or sandbox description exists; the backend resolves the extra
-directories it derives (workspace membership) and the ones a caller names, stores the effective
-list on the session (so opening, delegation, engine switch and resume all read the same one), and
-reports what changed in the opening's `notices`.
+adapter before any process or sandbox description exists. The corresponding backend opening
+change resolves caller/workspace extra directories, stores the effective list and reports changes
+in opening notices; it is tracked and validated separately, not implied by the SDK transport.
 
-**Working directory across a resume.** The declared `cwd` keeps anchoring the project; alongside
-it, the backend records its effective spelling (`cwd_effective`) atomically at the opening,
-before any tool can start. A resume / switch / restart verifies the declared `cwd` against that
-reference: gone, denied, or no longer resolving to it → refused by name; a pre-reference session
-whose `cwd` runs through a custom link → refused with an explicit reopen (never silently
-followed, never silently re-anchored); a legacy plain `cwd` resumes. The absence of proof for a
-pre-reference link is documented, not guessed. A remote session's path is never canonicalized
-with the local filesystem.
+**Backend scope and remaining work.** The backend's declared `cwd` must keep anchoring the
+project: canonicalizing only this side breaks graph-hook project matching. Backend extra-directory
+resolution is a separate opening-only change under review, not a capability supplied by this SDK.
+A stored effective directory list is not proof that its targets stayed unchanged after an opening,
+delegation, switch or restart. Backend resume/reference checks, neutral-directory ownership and
+cleanup, remote paths and their lifecycle remain **unattested** here; no `cwd_effective` or durable
+root-identity guarantee is made by this document.
 
 **System aliases are pairs, not names.** A symlink is silenced as "the operating system's" only
 when both its name and its target match a recognized pair for that OS (`system_alias_pairs`,
 macOS: `/tmp`→`/private/tmp`, `/var`→`/private/var`, `/etc`→`/private/etc`, `/home`→`/System/Volumes/Data/home`;
 Linux: none by default). A chosen link bearing a system name on another OS is announced.
 
-**Verified here.** `cargo test -p nexus-claude --test codex_roots` (against `fake_codex`, no
+**Fixture coverage.** `cargo test -p nexus-claude --features provider-codex --test codex_roots` (against `fake_codex`, no
 connection, no paid turn): the symlinked working directory reaches `thread/start` as the real
 tree and the alias never reaches the wire; `writableRoots` carries the effective working
 directory and the effective extra directories; a dangling extra directory is never a writable
 root; an unresolvable working directory refuses the opening by name before any handshake.
-Backend side: `cargo test --lib chat::envelope::tests` and the `resolve_add_dirs` /
-`verified_resume_add_dirs` tests (explicit alias resolved and said, dangling explicit root
-refused, relative root joined to the session, workspace member on another machine left out and
-said, cwd never duplicated, and a stored root verified again before a resume spawns anything:
-gone or now denied → left out and logged; a stored path that runs through a link → refused by
-name, since a record written by this seam holds effective paths).
+The backend's opening-only `resolve_add_dirs`/envelope fixtures have their own results and
+publication status; this SDK command neither runs them nor verifies backend resume behavior.
 
 **Not verified here.** That a real `codex app-server` sandbox then accepts the writes: the fake
 replays the protocol, it does not enforce a seatbelt profile. That end-to-end proof needs a real
