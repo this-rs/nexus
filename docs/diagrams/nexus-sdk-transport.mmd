@@ -1,6 +1,6 @@
 %% name: nexus-sdk-transport
 %% covers: claude-code-sdk-rs/src/transport/*.rs, claude-code-sdk-rs/tests/claude_path_boundary.rs
-%% verified: 4ebf180f
+%% verified: f1ae5db6
 flowchart TD
     subgraph legend["Légende"]
         direction LR
@@ -43,7 +43,7 @@ flowchart TD
     %% ===================================================================
     subgraph lookup["Localiser le CLI — subprocess.rs"]
         direction TB
-        CTOR["✅ SubprocessTransport::new, new_async,<br/>with_cli_path, for_print_mode : LocalCliContext PATH/cwd gelé<br/><i>vérifié : vrais constructeurs + fake_claude, claude_path_boundary sur source 4ebf180f</i>"]
+        CTOR["✅ SubprocessTransport::new, new_async,<br/>with_cli_path, for_print_mode : LocalCliContext PATH/cwd gelé<br/><i>vérifié : vrais constructeurs + fake_claude, claude_path_boundary sur arbre f1ae5db6 identique à la source mesurée 4ebf180f</i>"]
         EXPLICIT["✅ LocalCliContext::explicit_cli / find_name : nom configuré cherché sur le PATH capturé, candidats absolus dans l’ordre et contrôles executable/PATHEXT ; chemin relatif contre cwd, absolu gardé.<br/>Nom absent : ConfigError, sans autre CLI ni téléchargement ; with_cli_path refuse connect avant sonde.<br/><i>vérifié : noms, chemins relatifs, cwd contenant : et refus durable, claude_path_boundary</i>"]
         FIND["✅ resolve_cli_path_in sans cli_path : find_name sur le PATH capturé, puis repli historique find_claude_cli (host/cache/install) ; ce repli n’est pas retiré.<br/><i>vérifié : 4 entrées de découverte dans claude_path_boundary ; cache/install : fixtures historiques</i>"]
         FOUNDPATH["✅ trouvé sur le PATH<br/><i>vérifié : binaire planté sur un PATH bac à sable</i>"]
@@ -53,7 +53,7 @@ flowchart TD
         ERRLIST["✅ CliNotFound, diagnostic npm install -g<br/>plus tous les chemins essayés<br/><i>vérifié : faux node planté sur le PATH</i>"]
         ERRHOME["🟠 CliNotFound « Unable to determine home directory »<br/>inatteignable depuis un test : sans HOME,<br/>dirs retombe sur getpwuid et réussit"]
         DOWNLOAD["⚪ cli_download::download_cli<br/>réseau : hors test"]
-        LAUNCHCTX["✅ LaunchContext + LocalCliContext : même programme/PATH/cwd pour préflight et ouverture, interpréteur env-based compris ; options.env hors préflight sauf PATH, aucun nouveau grant HOME/SSH.<br/>query_print_mode partage résolution et builder mais n’a PAS de préflight.<br/><i>source 4ebf180f : 6 tests Cargo = 5 parents fonctionnels + entrée enfant neutre ; 24 sous-cas isolés ; transport 108 verts ; lib all-features 1272 verts et 2 ignorés ; HOME/XDG temporaires. Mutant programme B : 1 enfant new rouge puis restauration verte ; traces existantes revalidées, ancien script exit1 conservé, aucun nouveau Cargo au recheck. Pas d’attestation Windows/compte/SSH/TOCTOU.</i>"]
+        LAUNCHCTX["✅ LaunchContext + LocalCliContext : même programme/PATH/cwd pour préflight et ouverture, interpréteur env-based compris ; options.env hors préflight sauf PATH, aucun nouveau grant HOME/SSH.<br/>query_print_mode partage résolution et builder mais n’a PAS de préflight.<br/><i>arbre f1ae5db6 identique à la source mesurée 4ebf180f : 6 tests Cargo = 5 parents fonctionnels + entrée enfant neutre ; 24 sous-cas isolés ; transport 108 verts ; lib all-features 1272 verts et 2 ignorés ; HOME/XDG temporaires. Mutant programme B : 1 enfant new rouge puis restauration verte ; traces existantes revalidées, ancien script exit1 conservé, aucun nouveau Cargo au recheck. Pas d’attestation Windows/compte/SSH/TOCTOU.</i>"]
         CTOR --- LAUNCHCTX
         CTOR -->|"options.cli_path présent"| EXPLICIT
         CTOR -->|"absent"| FIND
@@ -105,7 +105,7 @@ flowchart TD
         ENVDEF["🟠 ClaudeCodeOptions::env_policy vaut InheritAll par défaut (comportement historique) ;<br/>la liste blanche devient le défaut par ClaudeCodeProvider (façade agent), pas ici<br/><i>vérifié : default_policy_still_inherits_the_host_environment</i>"]
         MCPFILE["✅ mcp_config_via_file : la config MCP (identifiants des serveurs) va dans un fichier 0600<br/>d’un répertoire 0700 (SecretFile), --mcp-config reçoit le chemin ; supprimé à disconnect, au Drop, et à la fin de stdout en mode print ;<br/>échec d’écriture = erreur, jamais de repli sur argv<br/><i>vérifié : tests/transport_env_allowlist.rs (3 tests, dont le témoin « inline par défaut ») ; print : print_mode_honours_mcp_config_via_file</i>"]
         PMNATIVE["✅ permission_mode_native : une chaîne (auto, dontAsk, manual) remplace l'énum au lieu de s'y ajouter dans --permission-mode ; None = rendu de l'énum inchangé<br/><i>vérifié : --lib transport::subprocess build_command_writes_a_native_permission_mode_verbatim (un seul --permission-mode, témoin sans chaîne)</i>"]
-        VERPROBE["✅ sonde de session : read_cli_version avec LocalCliContext::command ; le canari de options.env est absent du préflight et présent à l’ouverture.<br/>API standalone get_cli_version_with_policy inchangée.<br/><i>vérifié : claude_path_boundary, shim et interpréteur distingués ; fixtures locales source 4ebf180f</i>"]
+        VERPROBE["✅ sonde de session : read_cli_version avec LocalCliContext::command ; le canari de options.env est absent du préflight et présent à l’ouverture.<br/>API standalone get_cli_version_with_policy inchangée.<br/><i>vérifié : claude_path_boundary, shim et interpréteur distingués ; fixtures locales arbre f1ae5db6 identique à la source mesurée 4ebf180f</i>"]
         UNIQUE["✅ build_cli_command(cli_path, options, mode, fichier MCP, fichiers de prompt) : UN seul constructeur,<br/>appelé par build_command (flux) ET par query() (print) ; produit arguments, répertoire et environnement<br/>mcp_secret_file écrit le fichier MCP quand l’option le demande, l’appelant le garde en vie<br/><i>vérifié : quatre fixtures d’argv enregistrées AVANT le refactor (flux identique, print identique à l’ordre près, même multiset) ;<br/>tests/print_mode_unified.rs — rouge constaté : print ignorait --settings, --add-dir, --fork-session, permission_mode_native<br/>et laissait les secrets MCP sur argv malgré mcp_config_via_file</i>"]
         PRINTMODE["✅ mode Print : pas de --input-format ; --setting-sources seulement si l’appelant a choisi des sources<br/>(une valeur vide couperait le chargement des réglages) ; --print -- prompt en dernier ;<br/>stdin, groupe de processus et CLAUDE_CODE_ENTRYPOINT restent à l’appelant<br/><i>vérifié : print_mode_line_keeps_its_shape</i>"]
         ALWAYS --- UNIQUE
