@@ -179,8 +179,9 @@ async fn query_print_mode(
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::sync::Mutex;
 
-    // The same resolution every entry point uses (HOST-TOOLCHAIN): an explicit
-    // `cli_path`/remote as given, else the CLI on the environment `options.env` carries —
+    // The same resolution every entry point uses (HOST-TOOLCHAIN): a local
+    // configured name/path frozen on the launch PATH/cwd, or a remote as given;
+    // otherwise the CLI on the environment `options.env` carries —
     // the operator's PATH — before nexus's own search. One rule for `new`,
     // `for_print_mode` and this print-mode query, so they cannot pick two binaries.
     let cli_path = crate::transport::subprocess::resolve_cli_path(&options)?;
