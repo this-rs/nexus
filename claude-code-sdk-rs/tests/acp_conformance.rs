@@ -815,10 +815,7 @@ async fn a_cancelled_turn_answers_the_pending_permission_cancelled_then_sends_se
         matches!(e, AgentEvent::PermissionAsk { .. })
     })
     .await;
-    let outcome = session
-        .interrupt(InterruptScope::TurnOnlyOnly)
-        .await
-        .unwrap();
+    let outcome = session.interrupt(InterruptScope::TurnOnly).await.unwrap();
     assert!(outcome.turn_interrupted);
     let events = collect(stream).await;
     assert_eq!(stop_of(&events), StopReason::Interrupted);
@@ -890,10 +887,7 @@ async fn interrupt_sends_session_cancel_and_the_turn_ends_when_the_agent_says_ca
     let staging = Staging::new();
     let session = staging.open("interruption_en_flux").await;
     // Outside a turn: nothing to cancel, nothing sent.
-    let idle = session
-        .interrupt(InterruptScope::TurnOnlyOnly)
-        .await
-        .unwrap();
+    let idle = session.interrupt(InterruptScope::TurnOnly).await.unwrap();
     assert!(!idle.turn_interrupted);
     assert!(staging.requests("session/cancel").is_empty());
 
@@ -908,7 +902,7 @@ async fn interrupt_sends_session_cancel_and_the_turn_ends_when_the_agent_says_ca
         Some(ProviderError::TurnInProgress)
     );
     let outcome = session
-        .interrupt(InterruptScope::TurnOnlyAndTools)
+        .interrupt(InterruptScope::TurnAndTools)
         .await
         .unwrap();
     assert!(outcome.turn_interrupted);

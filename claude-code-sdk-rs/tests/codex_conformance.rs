@@ -1181,10 +1181,7 @@ async fn model_and_policy_changes_apply_from_the_next_turn() {
         matches!(event, AgentEvent::Delta { .. })
     })
     .await;
-    session
-        .interrupt(InterruptScope::TurnOnlyOnly)
-        .await
-        .unwrap();
+    session.interrupt(InterruptScope::TurnOnly).await.unwrap();
     collect(stream).await;
     let params = &staging.requests("turn/start")[0]["params"];
     assert_eq!(params["model"], "gpt-other");
@@ -1324,7 +1321,7 @@ async fn one_turn_at_a_time_and_nothing_else_is_sent_for_the_refused_one() {
         Some(ProviderError::TurnInProgress)
     );
     let outcome = session
-        .interrupt(InterruptScope::TurnOnlyAndTools)
+        .interrupt(InterruptScope::TurnAndTools)
         .await
         .unwrap();
     assert!(outcome.turn_interrupted);
