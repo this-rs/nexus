@@ -1949,10 +1949,19 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
     )
     .await
     .expect("send_turn answers");
-    match next {
-        Err(ProviderError::TurnInProgress) => panic!("the slot stayed taken"),
-        _ => {},
-    }
+    let events = collect(next.expect("the next turn is admitted after the interrupt")).await;
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "the newly admitted turn must really complete: {events:?}"
+    );
     let _ = session.close().await;
 }
 
