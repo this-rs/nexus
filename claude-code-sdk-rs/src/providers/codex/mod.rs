@@ -463,13 +463,22 @@ impl CodexProvider {
         })
     }
 
-    async fn run_version(&self) -> Result<String, ProviderError> {
+    /// Runs `codex --version` with the SAME environment the app-server is launched with (the
+    /// caller builds it): a `codex` named by the session's PATH, not only the instance's, so
+    /// the version check and the session cannot pick two binaries (review of eb325).
+    async fn run_version(
+        &self,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+    ) -> Result<String, ProviderError> {
         let launch = Launch {
             program: self.config.program.clone(),
             args: vec!["--version".to_owned()],
             env_policy: self.base_policy(&[]),
-            env: self.instance_env(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()),
+            env,
+            // The SAME cwd the app-server runs in, so a relative PATH entry resolves the version
+            // against the launch cwd too (review of 3db8122f).
+            cwd,
         };
         let mut command = transport::command(&launch);
         command
@@ -496,9 +505,15 @@ impl CodexProvider {
     /// The installed version, refused when it is older than
     /// [`MIN_APP_SERVER_VERSION`] (`Unsupported { app_server }`, what `health()`
     /// answers too): `open` and `resume` must not start an `app-server` the wire
-    /// types were never written for. Costs one `codex --version` per call.
-    async fn checked_version(&self) -> Result<String, ProviderError> {
-        let output = self.run_version().await?;
+    /// types were never written for. Costs one `codex --version` per call, run with the
+    /// caller's FINAL environment AND cwd (instance + session, same as the app-server) so it
+    /// versions the same binary from the same place.
+    async fn checked_version(
+        &self,
+        env: &[(String, String)],
+        cwd: &std::path::Path,
+    ) -> Result<String, ProviderError> {
+        let output = self.run_version(env.to_vec(), cwd.to_path_buf()).await?;
         let found = parse_version(&output)
             .ok_or_else(|| ProviderError::protocol("`codex --version` printed no version"))?;
         let minimum = parse_version(MIN_APP_SERVER_VERSION).unwrap_or((0, 0, 0));
@@ -598,8 +613,11 @@ impl CodexProvider {
     }
 
     async fn list_models(&self) -> Result<ModelCatalog, ProviderError> {
-        // Before any process: a codex too old for `app-server` would start its TUI.
-        self.checked_version().await?;
+        // Before any process: a codex too old for `app-server` would start its TUI. The listing
+        // has no session, so it versions the instance's own environment (as it launches); its
+        // cwd is the server's (the home dir is created only just after).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        self.checked_version(&self.instance_env(), &cwd).await?;
         self.ensure_home()?;
         let launch = Launch {
             program: self.config.program.clone(),
@@ -667,8 +685,13 @@ impl CodexProvider {
             .map_err(|problem| ProviderError::invalid(problem.to_string()))?;
         spec.cwd = roots.cwd.clone();
         spec.extra_dirs = roots.extra_dirs.clone();
-        // Before the credential is resolved or any process is started.
-        self.checked_version().await?;
+        // The version check runs with a CLOSED, minimal context so it sees the SAME PATH/cwd as
+        // the app-server — instance vars plus the session's own — but NEVER the MCP env (which
+        // carries generated credentials) and NEVER the API secret (added below). `codex
+        // --version` must not receive a token (review of 3db8122f).
+        let mut version_env = self.instance_env();
+        version_env.extend(spec.env.set.iter().map(|(n, v)| (n.clone(), v.clone())));
+        self.checked_version(&version_env, &spec.cwd).await?;
         let model = spec
             .model
             .clone()
@@ -678,10 +701,8 @@ impl CodexProvider {
             .resolve(&self.config.instance_id, &self.config.credential)
             .await?;
         self.ensure_home()?;
-
-        // Environment: the allowlist, then explicit variables only.
-        let mut env = self.instance_env();
-        env.extend(spec.env.set.iter().map(|(n, v)| (n.clone(), v.clone())));
+        // The APP-SERVER gets the session env PLUS the MCP env and the API secret.
+        let mut env = version_env;
         env.extend(mcp.env.iter().map(|(n, v)| (n.clone(), v.clone())));
         if let Some(secret) = &secret {
             env.push((CODEX_API_KEY_ENV.to_owned(), secret.expose().to_owned()));
@@ -965,7 +986,8 @@ impl AgentProvider for CodexProvider {
     }
 
     async fn health(&self) -> ProviderHealth {
-        let output = match self.run_version().await {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let output = match self.run_version(self.instance_env(), cwd).await {
             Ok(output) => output,
             Err(error) => return ProviderHealth::unavailable(error),
         };
@@ -1420,6 +1442,56 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// The VERSION is read from the environment the caller passes (instance + session), not the
+    /// instance's alone: a `codex` named by the session PATH is versioned, and an old one is
+    /// rejected while a supported one passes — helpers swapped both ways, no account, no turn
+    /// (review of 3db8122f: `checked_version` must use the final env, not `instance_env`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_version_versions_the_passed_env_not_the_instance() {
+        use std::os::unix::fs::PermissionsExt;
+        let old = tempfile::tempdir().unwrap();
+        let supported = tempfile::tempdir().unwrap();
+        for (dir, version) in [(&old, "0.1.0"), (&supported, "0.200.0")] {
+            let f = dir.path().join("codex");
+            std::fs::write(&f, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = CodexConfig::new("inst");
+        config.program = "codex".into(); // bare -> resolved from the PASSED env PATH
+        let provider = CodexProvider::new(config);
+        let cwd = std::env::temp_dir();
+        let env_for = |dir: &tempfile::TempDir| {
+            vec![(
+                "PATH".to_string(),
+                dir.path().to_string_lossy().into_owned(),
+            )]
+        };
+        // Old helper rejected, supported accepted — and then SWAPPED, so the decision follows
+        // the env value rather than a fixed instance PATH.
+        assert!(
+            provider
+                .checked_version(&env_for(&old), &cwd)
+                .await
+                .is_err(),
+            "an old codex (0.1.0) must be rejected"
+        );
+        assert!(
+            provider
+                .checked_version(&env_for(&supported), &cwd)
+                .await
+                .is_ok(),
+            "a supported codex (0.200.0) must pass"
+        );
+        assert!(
+            provider
+                .checked_version(&env_for(&old), &cwd)
+                .await
+                .is_err(),
+            "swapping back to the old env rejects again"
+        );
     }
 
     /// Measured: the server lists 8 models, the configuration declared `gpt-6.2-astra`

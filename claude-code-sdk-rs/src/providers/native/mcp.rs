@@ -589,7 +589,8 @@ impl StdioInner {
         let mut cmd = isolated_command_in(
             command,
             &policy,
-            &LaunchContext::from_env(launch.env.set.iter().chain(server_env.iter())),
+            &LaunchContext::from_env(launch.env.set.iter().chain(server_env.iter()))
+                .with_cwd(launch.cwd.clone()),
         );
         cmd.args(args)
             .current_dir(&launch.cwd)

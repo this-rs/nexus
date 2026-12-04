@@ -134,7 +134,8 @@ pub fn spawn_error(error: &std::io::Error, program: &std::path::Path) -> Provide
 /// server's inherited one, so the program the session's environment selects is the one
 /// that runs (never a homonym earlier in the server's own `PATH`).
 pub fn command(launch: &Launch) -> tokio::process::Command {
-    let context = LaunchContext::from_env(launch.env.iter().map(|(name, value)| (name, value)));
+    let context = LaunchContext::from_env(launch.env.iter().map(|(name, value)| (name, value)))
+        .with_cwd(launch.cwd.clone());
     let mut cmd = isolated_command_in(&launch.program, &launch.env_policy, &context);
     cmd.args(&launch.args).current_dir(&launch.cwd);
     for (name, value) in &launch.env {

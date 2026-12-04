@@ -404,7 +404,10 @@ fn local_cli_command(
     // is resolved against the `PATH` `options.env` sets (the operator's `process_path`),
     // not the server's inherited one, so the CLI that runs is the one the session's
     // environment selects — resolved BEFORE the loop below applies `options.env`.
-    let context = super::spawn::LaunchContext::from_env(options.env.iter());
+    let mut context = super::spawn::LaunchContext::from_env(options.env.iter());
+    if let Some(cwd) = &options.cwd {
+        context = context.with_cwd(cwd.clone());
+    }
     let mut cmd = super::spawn::isolated_command_in(cli_path, &options.env_policy, &context);
 
     // Always use output-format stream-json and verbose (like Python SDK)
@@ -793,7 +796,12 @@ pub(crate) fn resolve_cli_path(options: &ClaudeCodeOptions) -> Result<PathBuf> {
             "claude-code",
             "claude-code.exe",
         ];
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // A relative PATH entry is resolved against the LAUNCH cwd (the child runs there), not
+        // the server's process cwd which `which_in` would otherwise use.
+        let cwd = options
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         for &name in names {
             if let Ok(found) = which::which_in(name, Some(path), &cwd) {
                 debug!(

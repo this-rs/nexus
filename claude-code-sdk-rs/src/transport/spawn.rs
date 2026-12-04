@@ -161,7 +161,10 @@ impl EnvPolicy {
 }
 
 /// Applies `policy` to a command **before** any explicit `cmd.env(..)`:
-/// `env_clear` also drops variables already set on the command.
+/// `env_clear` also drops variables already set on the command. The child `PATH` comes from the
+/// host's (for [`isolated_command`](crate::transport::spawn::isolated_command), which captures
+/// the host); [`isolated_command_in`](crate::transport::spawn::isolated_command_in) passes the
+/// launch context's PATH so resolution and the child env are one reading.
 pub fn apply_env_policy(cmd: &mut Command, policy: &EnvPolicy) {
     apply_env_policy_from(cmd, policy, std::env::vars_os());
 }
@@ -169,6 +172,38 @@ pub fn apply_env_policy(cmd: &mut Command, policy: &EnvPolicy) {
 /// [`apply_env_policy`] over an explicit host environment (for tests).
 pub(crate) fn apply_env_policy_from<I>(cmd: &mut Command, policy: &EnvPolicy, host_env: I)
 where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    apply_env_policy_with_path(cmd, policy, host_env, PathBase::Host);
+}
+
+/// Where the child `PATH` comes from. `Host` is the historical behaviour (the host's own PATH);
+/// `Context` is the launch context's — `Some` is its captured PATH, and `None` is a context that
+/// captured NO PATH, which must NOT fall back to a LATER host read (that was the late-B leak:
+/// capture with no PATH, host gains B before the command is built).
+#[derive(Clone, Copy)]
+enum PathBase<'a> {
+    Host,
+    Context(Option<&'a OsStr>),
+}
+
+/// [`apply_env_policy`] with the child `PATH` taken from the launch context (the same directories
+/// resolution used), so a program resolved from the launch PATH and every helper the child runs
+/// search the SAME places — and a context that captured no PATH never inherits a later host one.
+pub(crate) fn apply_env_policy_with_context(
+    cmd: &mut Command,
+    policy: &EnvPolicy,
+    path: Option<&OsStr>,
+) {
+    apply_env_policy_with_path(cmd, policy, std::env::vars_os(), PathBase::Context(path));
+}
+
+fn apply_env_policy_with_path<I>(
+    cmd: &mut Command,
+    policy: &EnvPolicy,
+    host_env: I,
+    base: PathBase<'_>,
+) where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
     let EnvPolicy::Allowlist { home, .. } = policy else {
@@ -182,21 +217,29 @@ where
             continue;
         };
         if is_path_var(name_str) {
-            // The child gets the same executable search as the Claude Code CLI (see
-            // [`search_dirs`]): a daemon's PATH is `/usr/bin:/bin`, which hides `gh`,
-            // `codex` and the npm-installed tools a login shell sees. The host's own
-            // SPELLING is kept: Windows names it `Path`, and setting `PATH` as well would
-            // write the same variable twice — measured 03/12/2026, that empty second
-            // spelling made the child lose its PATH and the Windows conformance suite fail
-            // with "provider process exited".
-            cmd.env(&name, augmented_path(&value));
+            // The base of the child PATH is the launch context's when there is one (so it
+            // matches the PATH resolution used), else the host's. The host's own SPELLING is
+            // kept: Windows names it `Path`, and setting `PATH` as well would write the same
+            // variable twice — measured 03/12/2026, that empty second spelling made the child
+            // lose its PATH and the Windows conformance suite fail with "provider process
+            // exited".
+            let path_base: &OsStr = match base {
+                PathBase::Host => value.as_os_str(),
+                PathBase::Context(Some(captured)) => captured,
+                PathBase::Context(None) => OsStr::new(""),
+            };
+            cmd.env(&name, augmented_path(path_base));
             saw_path = true;
         } else if policy.allows(name_str) {
             cmd.env(&name, &value);
         }
     }
     if !saw_path {
-        cmd.env("PATH", augmented_path(OsStr::new("")));
+        let path_base: &OsStr = match base {
+            PathBase::Host | PathBase::Context(None) => OsStr::new(""),
+            PathBase::Context(Some(captured)) => captured,
+        };
+        cmd.env("PATH", augmented_path(path_base));
     }
     if let Some(home) = home {
         cmd.env("HOME", home);
@@ -231,9 +274,10 @@ pub fn isolated_command(program: impl AsRef<OsStr>, policy: &EnvPolicy) -> Comma
 }
 
 /// [`isolated_command`] against an explicit [`LaunchContext`]: a bare name is resolved in
-/// the `PATH` the child will actually carry, so the binary that runs is the one the
-/// environment selects — the same rule `execvp` applies to the child, never the server's
-/// inherited `PATH`. The environment `policy` installs is unchanged.
+/// the `PATH` the child will actually carry, and the child environment INSTALLS that same
+/// `PATH` (per the allowlist) — so the binary that runs and every helper it spawns search the
+/// same directories, never the server's on one side and the launch's on the other. An explicit
+/// path (containing a separator), or a non-isolated policy, is left untouched.
 pub fn isolated_command_in(
     program: impl AsRef<OsStr>,
     policy: &EnvPolicy,
@@ -241,7 +285,7 @@ pub fn isolated_command_in(
 ) -> Command {
     let program = resolve_program_in(program.as_ref(), policy, context);
     let mut cmd = Command::new(program);
-    apply_env_policy(&mut cmd, policy);
+    apply_env_policy_with_context(&mut cmd, policy, context.path());
     cmd
 }
 
@@ -321,37 +365,45 @@ fn resolve_program_in(program: &OsStr, policy: &EnvPolicy, context: &LaunchConte
     context.locate(program).unwrap_or(given)
 }
 
-/// An immutable snapshot of what a launch may search: at minimum the `PATH` its child
-/// environment will carry. Captured ONCE at a boundary (a session opening, a cache
-/// entry, a probe) and shared by resolution, the child environment and any cache key, so
-/// none of them can read two different `PATH`s and disagree about which `codex`, `gh` or
-/// `claude` runs.
+/// An immutable snapshot of what a launch may search: the `PATH` its child environment will
+/// carry AND the working directory relative `PATH` entries are resolved against. Captured
+/// ONCE at a boundary (a session opening, a cache entry, a probe) and shared by resolution,
+/// the child environment and any cache key, so none of them can read two different `PATH`s
+/// (or two different cwds) and disagree about which `codex`, `gh` or `claude` runs.
 ///
-/// `None` means "the server's own `PATH`", whatever it inherited: nothing is invented, so
-/// a host with no `PATH` still resolves exactly as before.
+/// The `PATH` is CAPTURED here, never re-read: when the launch environment names one that
+/// value is used, otherwise the host's `PATH` is taken NOW (so a later host change cannot make
+/// resolution and the child env disagree).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchContext {
     path: Option<std::ffi::OsString>,
+    /// The directory the launch runs in; a RELATIVE `PATH` entry is resolved against it (the
+    /// child gets that cwd as `current_dir`, so this is the same base the child would use).
+    cwd: Option<PathBuf>,
 }
 
 impl LaunchContext {
-    /// The host's `PATH` as it is right now (read once, then immutable).
+    /// The host's `PATH` and no explicit cwd (read once, then immutable).
     pub fn capture() -> Self {
         Self {
             path: std::env::var_os("PATH"),
+            cwd: None,
         }
     }
 
-    /// A context pinned to an explicit `PATH` (the child's final one); `None` falls back
-    /// to the host's.
+    /// A context pinned to an explicit `PATH` (the child's final one); `None` captures the
+    /// host's `PATH` now (still a snapshot, never a later read).
     pub fn from_path(path: Option<std::ffi::OsString>) -> Self {
-        Self { path }
+        Self {
+            path: path.or_else(|| std::env::var_os("PATH")),
+            cwd: None,
+        }
     }
 
     /// The context an explicit launch environment pins: its `PATH` entry, the last one
     /// winning — the same rule `Command::env` applies to the child, and the same
-    /// case-insensitive spelling on Windows (`Path` counts). The `PATH` a launch does
-    /// NOT set leaves [`Self::capture`]'s value in force.
+    /// case-insensitive spelling on Windows (`Path` counts). An environment that sets NO
+    /// `PATH` captures the host's now, so resolution and the child env are one reading.
     pub fn from_env<I, K, V>(env: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -367,31 +419,64 @@ impl LaunchContext {
                 path = Some(value.as_ref().to_owned());
             }
         }
-        Self { path }
+        Self {
+            path: path.or_else(|| std::env::var_os("PATH")),
+            cwd: None,
+        }
     }
 
-    /// The `PATH` this context resolves with: the pinned one, else the host's.
+    /// Pins the directory the launch runs in, so a relative `PATH` entry resolves against the
+    /// same base the child would use (the adapters pass `launch.cwd`/`options.cwd`). It is made
+    /// ABSOLUTE here: a relative cwd would resolve `bin` to `cwd/bin` for the server crawl and
+    /// the child would then resolve `cwd/bin` again against its own `current_dir(cwd)` — a
+    /// double prefix (review of 3db8122f).
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        let cwd = cwd.into();
+        self.cwd = Some(std::path::absolute(&cwd).unwrap_or(cwd));
+        self
+    }
+
+    /// The `PATH` this context resolves with (captured; `None` = the host had none).
     pub fn path(&self) -> Option<&OsStr> {
         self.path.as_deref()
     }
 
-    /// The file a bare `program` designates under this context, when one exists.
-    pub fn locate(&self, program: &OsStr) -> Option<PathBuf> {
-        find_in(program, &search_dirs(self.effective_path().as_os_str()))
+    /// The launch cwd (already absolutized by [`Self::with_cwd`]). Test-only.
+    #[cfg(test)]
+    pub(crate) fn cwd_for_test(&self) -> Option<&Path> {
+        self.cwd.as_deref()
     }
 
-    /// The `PATH` to search: what was pinned, else what the host has now.
+    /// The file a bare `program` designates under this context, when one exists.
+    pub fn locate(&self, program: &OsStr) -> Option<PathBuf> {
+        find_in_in(
+            program,
+            &search_dirs(self.effective_path().as_os_str()),
+            self.cwd.as_deref(),
+        )
+    }
+
+    /// The `PATH` to search: what was captured. Never re-read from the host.
     fn effective_path(&self) -> std::ffi::OsString {
-        self.path
-            .clone()
-            .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+        self.path.clone().unwrap_or_default()
     }
 }
 
-/// The first directory of `dirs` holding a file called `program`.
-fn find_in(program: &OsStr, dirs: &[PathBuf]) -> Option<PathBuf> {
+/// The first directory of `dirs` holding a file called `program`. A RELATIVE directory is
+/// resolved against `cwd` (the launch's), not the server's process cwd — the child runs in
+/// `cwd`, so that is the base its own `PATH` entries mean. Without a cwd the server's stands.
+fn find_in_in(program: &OsStr, dirs: &[PathBuf], cwd: Option<&Path>) -> Option<PathBuf> {
     dirs.iter()
-        .map(|dir| dir.join(program))
+        .map(|dir| {
+            let dir = if dir.is_absolute() {
+                dir.clone()
+            } else if let Some(cwd) = cwd {
+                cwd.join(dir)
+            } else {
+                dir.clone()
+            };
+            dir.join(program)
+        })
         .find(|candidate| candidate.is_file())
 }
 
@@ -774,10 +859,11 @@ mod tests {
             Some(b_dir.join(name)),
             "the context built from the launch env resolves B"
         );
-        // A launch that sets no PATH leaves the snapshot on the host: nothing invented.
+        // A launch that sets no PATH captures the host's NOW (a snapshot, not a later read):
+        // it resolves exactly as `capture` does, because that is the value it took.
         assert_eq!(
             LaunchContext::from_env(std::iter::empty::<(&str, &str)>()).path(),
-            None
+            LaunchContext::capture().path()
         );
         // Absence is real, not a PATH defect: an unknown name comes back bare so spawn
         // reports `NotFound` instead of silently running the server's homonym.
@@ -840,7 +926,165 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(spelled.path(), Some(OsStr::new("/win")));
         } else {
-            assert_eq!(spelled.path(), None);
+            // `Path` is not the variable off Windows: the entry is ignored and the host's PATH
+            // is captured (a snapshot), never the `/win` value.
+            assert_ne!(
+                spelled.path(),
+                Some(OsStr::new("/win")),
+                "a `Path` spelling is not honored off Windows"
+            );
+            assert_eq!(spelled.path(), LaunchContext::capture().path());
         }
+    }
+
+    /// `with_cwd` makes the launch cwd ABSOLUTE, so a relative `PATH` entry resolved against it
+    /// is not prefixed twice (`cwd/bin` for the server crawl, then `cwd` again by the child's
+    /// `current_dir`). Deterministic: no chdir needed (review of 3db8122f).
+    #[test]
+    fn with_cwd_absolutizes_so_a_relative_entry_is_not_double_prefixed() {
+        let ctx = LaunchContext::from_path(None).with_cwd("relative-dir");
+        assert!(
+            ctx.cwd_for_test().expect("cwd set").is_absolute(),
+            "with_cwd must absolutize the launch cwd"
+        );
+    }
+
+    /// A context that captured NO `PATH` must not inherit a LATER host `PATH`: the child PATH is
+    /// the empty base (standard directories), never the host's late `B`. Injected host env, so no
+    /// process-global mutation (review of 3db8122f).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_context_that_captured_no_path_does_not_inherit_a_late_host_path() {
+        let mut sh = Command::new("/bin/sh");
+        apply_env_policy_with_path(
+            &mut sh,
+            &EnvPolicy::allowlist(),
+            vec![(
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/late-B-dir:/bin"),
+            )],
+            PathBase::Context(None),
+        );
+        sh.args(["-c", "printf %s \"$PATH\""]);
+        let out = sh.output().await.expect("the shell runs");
+        let child_path = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !child_path.contains("late-B-dir"),
+            "a captured-absent PATH must not inherit a late host PATH: {child_path}"
+        );
+    }
+
+    /// A RELATIVE `PATH` entry resolves against the LAUNCH cwd (the child runs there), not the
+    /// server's process cwd. The launch cwd's `bin/tool` wins over an absolute directory listed
+    /// after it — and the adapters pass that cwd (`codex` checked here as the representative).
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_entry_resolves_against_the_launch_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let launch = tempfile::tempdir().unwrap(); // the launch cwd (B)
+        let other = tempfile::tempdir().unwrap(); // an absolute dir listed after `bin`
+        std::fs::create_dir_all(launch.path().join("bin")).unwrap();
+        let b_tool = launch.path().join("bin").join("tool");
+        let a_tool = other.path().join("tool");
+        std::fs::write(&b_tool, b"#!/bin/sh\necho B\n").unwrap();
+        std::fs::write(&a_tool, b"#!/bin/sh\necho A\n").unwrap();
+        for f in [&b_tool, &a_tool] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // PATH = a RELATIVE `bin` (means "bin under the launch cwd") then the absolute other dir.
+        let path = std::env::join_paths([std::path::Path::new("bin"), other.path()]).unwrap();
+        let ctx =
+            LaunchContext::from_path(Some(path.clone())).with_cwd(launch.path().to_path_buf());
+        let cmd = isolated_command_in("tool", &EnvPolicy::allowlist(), &ctx);
+        assert_eq!(
+            cmd.as_std().get_program(),
+            b_tool.as_os_str(),
+            "the relative `bin` must resolve against the launch cwd (B), not the server cwd"
+        );
+        // The Codex caller passes `launch.cwd` to the same resolution. `provider-codex` is OFF
+        // by default, so this block is compiled only with the feature — the generic assertion
+        // above proves the resolution without it.
+        #[cfg(feature = "provider-codex")]
+        {
+            let launch_spec = crate::providers::codex::transport::Launch {
+                program: std::path::PathBuf::from("tool"),
+                args: Vec::new(),
+                env_policy: EnvPolicy::allowlist(),
+                env: vec![("PATH".to_string(), path.to_string_lossy().into_owned())],
+                cwd: launch.path().to_path_buf(),
+            };
+            let cmd = crate::providers::codex::transport::command(&launch_spec);
+            assert_eq!(
+                cmd.as_std().get_program(),
+                b_tool.as_os_str(),
+                "the Codex caller must pass the launch cwd through"
+            );
+        }
+    }
+
+    /// The CHILD half of the snapshot test (subprocess-isolated, host PATH = B from the parent):
+    /// a context pinned to A makes BOTH the resolved program AND the child environment's PATH A,
+    /// so a helper the child spawns by name resolves A too — never the host B.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_snapshot_child() {
+        let Ok(a_dir) = std::env::var("NEXUS_PATH_SNAP_A") else {
+            return; // not the isolated child
+        };
+        println!("PATH-SNAP-CHILD-RAN");
+        let ctx = LaunchContext::from_path(Some(std::ffi::OsString::from(a_dir.clone())));
+        // Program: resolved from the snapshot A, not the host B.
+        let cmd = isolated_command_in("tool", &EnvPolicy::allowlist(), &ctx);
+        assert_eq!(
+            cmd.as_std().get_program(),
+            std::path::Path::new(&a_dir).join("tool").as_os_str(),
+            "the program must come from the snapshot A, not the host B"
+        );
+        // Helper: the child environment carries the SAME PATH (A first), so a helper the child
+        // spawns by bare name resolves A.
+        let mut sh = isolated_command_in("/bin/sh", &EnvPolicy::allowlist(), &ctx);
+        sh.args(["-c", "printf %s \"$PATH\""]);
+        let out = sh.output().await.expect("the shell runs");
+        let child_path = String::from_utf8_lossy(&out.stdout).into_owned();
+        let first = std::env::split_paths(&std::ffi::OsString::from(child_path.clone()))
+            .next()
+            .map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            first,
+            Some(a_dir.clone()),
+            "the child PATH must start with the snapshot A (helpers resolve A): {child_path}"
+        );
+    }
+
+    /// The PARENT half: pins the CHILD's host `PATH` to B and passes A in the environment, so a
+    /// context pinned to A must make program AND child PATH A. Asserts the child's sentinel so a
+    /// filter that matched nothing cannot pass silently.
+    #[cfg(unix)]
+    #[test]
+    fn the_child_path_and_program_come_from_the_snapshot_not_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for (dir, marker) in [(&a, "A"), (&b, "B")] {
+            let f = dir.path().join("tool");
+            std::fs::write(&f, format!("#!/bin/sh\necho {marker}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut host: Vec<_> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        host.insert(0, b.path().to_path_buf()); // host PATH = B first
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(&exe)
+            .args(["path_snapshot_child", "--test-threads", "1", "--nocapture"])
+            .env("PATH", std::env::join_paths(&host).unwrap())
+            .env("NEXUS_PATH_SNAP_A", a.path().to_string_lossy().into_owned())
+            .output()
+            .expect("spawn the isolated child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PATH-SNAP-CHILD-RAN"),
+            "the isolated child must have run and passed; stdout={stdout:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
