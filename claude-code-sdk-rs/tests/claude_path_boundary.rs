@@ -92,8 +92,9 @@ async fn a_missing_configured_name_neither_falls_back_nor_downloads_or_probes() 
 fn runtime(root: &Path, marker: &str, wire: &ClaudeCodeOptions) -> String {
     let transcript = PathBuf::from(&wire.env["FAKE_CLAUDE_TRANSCRIPT"]);
     format!(
-        "#!/bin/sh\nshift\ncase \"$1\" in\n  --version) phase=version ;;\n  *) phase=open ;;\nesac\nprintf '%s\\n' '{marker}:'\"$phase\" >> {marker_file}\nprintf '%s\\n' \"${{NEXUS_MCP_CANARY+present}}\" > {dump_prefix}.\"$phase\"\npwd -P > {cwd_prefix}.\"$phase\"\nif [ \"$phase\" = version ]; then printf '9.9.9\\n'; exit 0; fi\nexec /usr/bin/env -i HOME={home} XDG_CONFIG_HOME={xdg} XDG_DATA_HOME={xdg} XDG_CACHE_HOME={xdg} FAKE_CLAUDE_TRANSCRIPT={transcript} FAKE_CLAUDE_STDIN_TIMEOUT_MS=5000 FAKE_CLAUDE_MAX_RUNTIME_MS=10000 LLVM_PROFILE_FILE={profile} {fake} \"$@\"\n",
+        "#!/bin/sh\nprogram=\"$1\"\nshift\ncase \"$1\" in\n  --version) phase=version ;;\n  *) phase=open ;;\nesac\nprintf '%s\\n' \"$program\" > {program_prefix}.\"$phase\"\nprintf '%s\\n' '{marker}:'\"$phase\" >> {marker_file}\nprintf '%s\\n' \"${{NEXUS_MCP_CANARY+present}}\" > {dump_prefix}.\"$phase\"\npwd -P > {cwd_prefix}.\"$phase\"\nif [ \"$phase\" = version ]; then printf '9.9.9\\n'; exit 0; fi\nexec /usr/bin/env -i HOME={home} XDG_CONFIG_HOME={xdg} XDG_DATA_HOME={xdg} XDG_CACHE_HOME={xdg} FAKE_CLAUDE_TRANSCRIPT={transcript} FAKE_CLAUDE_STDIN_TIMEOUT_MS=5000 FAKE_CLAUDE_MAX_RUNTIME_MS=10000 LLVM_PROFILE_FILE={profile} {fake} \"$@\"\n",
         marker_file = quote(&root.join("marker")),
+        program_prefix = quote(&root.join("program")),
         dump_prefix = quote(&root.join("canary")),
         cwd_prefix = quote(&root.join("cwd")),
         home = quote(&root.join("home")),
@@ -255,6 +256,19 @@ async fn configured_cli_boundary_child() {
             expected,
             "both CLI identity AND env-based interpreter must use A exactly once"
         );
+        let expected_program = std::fs::canonicalize(root.join("a/bin/claude")).unwrap();
+        for phase in expected
+            .iter()
+            .map(|value| value.strip_prefix("A:").unwrap())
+        {
+            let program = std::fs::read_to_string(root.join(format!("program.{phase}")))
+                .expect("the env interpreter must record the CLI shim path before shifting it");
+            assert_eq!(
+                std::fs::canonicalize(program.trim()).unwrap(),
+                expected_program,
+                "the actual CLI shim must be A, not a B shim using A's interpreter"
+            );
+        }
         let cwd = std::fs::canonicalize(root.join("a")).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("cwd.open"))
