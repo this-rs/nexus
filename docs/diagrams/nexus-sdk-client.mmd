@@ -1,6 +1,7 @@
 %% name: nexus-sdk-client
 %% covers: claude-code-sdk-rs/src/client.rs, claude-code-sdk-rs/src/internal_query.rs, claude-code-sdk-rs/src/query.rs
 %% verified: 18865f7
+%% Test-isolation follow-up 2fb000dc: the ten HOME/email fixtures share the global serial_test lock with cli_download. Runtime arrows unchanged; the XDG assertion is retained. Proof: all-features SDK lib 1255 passed / 2 ignored after the reproduced parallel HOME failure.
 flowchart TD
     subgraph legend["Légende"]
         direction LR
