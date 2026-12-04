@@ -76,6 +76,11 @@ directory. An explicit executable path remains explicit. This does not grant HOM
 access or any additional environment name. Backend cache/reconfiguration parity is a separate
 consumer change; the SDK context alone does not attest it.
 
+Claude Code auto-discovery retains a historical fallback: if the captured session PATH has no
+matching CLI, the SDK can still search its cache, the host lookup and common installation paths.
+This change does not remove that fallback or prove that a missing session-PATH candidate fails
+closed. Configure an explicit executable path when that exact selection is required.
+
 Codex freezes the resolved harness program **once**, before checking its version. The version
 process receives only the closed instance/session environment, never generated MCP credentials
 or the resolved API credential. The app-server receives its authorized MCP environment and API

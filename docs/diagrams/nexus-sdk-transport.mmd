@@ -1,6 +1,6 @@
 %% name: nexus-sdk-transport
 %% covers: claude-code-sdk-rs/src/transport/*.rs
-%% verified: 8373c29
+%% verified: f5798de4
 flowchart TD
     subgraph legend["Légende"]
         direction LR
@@ -53,6 +53,8 @@ flowchart TD
         ERRLIST["✅ CliNotFound, diagnostic npm install -g<br/>plus tous les chemins essayés<br/><i>vérifié : faux node planté sur le PATH</i>"]
         ERRHOME["🟠 CliNotFound « Unable to determine home directory »<br/>inatteignable depuis un test : sans HOME,<br/>dirs retombe sur getpwuid et réussit"]
         DOWNLOAD["⚪ cli_download::download_cli<br/>réseau : hors test"]
+        LAUNCHCTX["✅ LaunchContext : PATH capturé (absence comprise), cwd du lancement pour entrées relatives ; résolution du programme et PATH enfant à partir du même contexte. PATH explicite non vide prioritaire, aucun nouveau grant HOME/SSH.<br/>La découverte Claude Code garde son repli historique cache/host/install si aucun CLI du contexte : ce lot ne promet pas ce refus.<br/><i>vérifié : --lib transport, 108 tests verts sur source f579 ; 1272 lib all-features verts, 2 ignorés ; HOME/XDG temporaires</i>"]
+        CTOR --- LAUNCHCTX
         CTOR -->|"options.cli_path présent"| EXPLICIT
         CTOR -->|"absent"| FIND
         CTOR -->|"new_async, auto_download_cli<br/>et recherche échouée"| DOWNLOAD
