@@ -31,6 +31,13 @@ fn config(extra_roots: &[CertificateDer<'static>]) -> Arc<ClientConfig> {
         // A root that cannot be parsed is not added: the connection then fails verification.
         let _ = roots.add(root.clone());
     }
+    // rustls 0.23.48 deprecates ring for lacking post-quantum algorithms. Keep the
+    // existing explicit provider/build policy here; a crypto-provider migration is
+    // a separate decision, not a side effect of a dependency refresh or parity fix.
+    #[allow(
+        deprecated,
+        reason = "ring remains the explicit TLS dependency policy; no PQ claim"
+    )]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
