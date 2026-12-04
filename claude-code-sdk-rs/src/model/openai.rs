@@ -125,6 +125,8 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+type VisionCache = HashMap<String, (Instant, Option<(bool, ImageSupportSource)>)>;
+
 /// An OpenAI-compatible model endpoint.
 pub struct OpenAiEndpoint {
     config: OpenAiEndpointConfig,
@@ -136,7 +138,7 @@ pub struct OpenAiEndpoint {
     /// The value carries its evidence: `Probed` only for the one-pixel probe,
     /// `Catalog` for the catalogue — never `Configured` (the declaration is read
     /// live, not cached).
-    vision: Mutex<HashMap<String, (Instant, Option<(bool, ImageSupportSource)>)>>,
+    vision: Mutex<VisionCache>,
     /// The server refused a request for its `reasoning_effort` (contract v10): a locked
     /// quirk, learned once for the life of the instance, so that no later turn pays a
     /// refused request for it. Learned the same way as the reasoning field name: from

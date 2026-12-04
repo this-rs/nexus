@@ -212,13 +212,10 @@ pub fn resolve(cwd: &Path, extra_dirs: &[PathBuf]) -> Result<Roots, RootProblem>
         renamed: Vec::new(),
         dropped: Vec::new(),
     };
-    if effective_cwd != cwd {
-        if let Some(alias) = alias_component(cwd) {
-            let _ = alias;
-            roots
-                .renamed
-                .push((cwd.to_path_buf(), effective_cwd.clone()));
-        }
+    if effective_cwd != cwd && alias_component(cwd).is_some() {
+        roots
+            .renamed
+            .push((cwd.to_path_buf(), effective_cwd.clone()));
     }
     for dir in extra_dirs {
         // A relative extra directory means "relative to where this session works", never
@@ -318,7 +315,7 @@ mod tests {
         let bench = Bench::new();
         let outside = bench.child("elsewhere");
         let alias = bench.link("escape", &outside);
-        let roots = resolve(&bench.root, &[alias.clone()]).expect("resolves");
+        let roots = resolve(&bench.root, std::slice::from_ref(&alias)).expect("resolves");
         assert_eq!(roots.extra_dirs, vec![outside.clone()]);
         assert_eq!(roots.renamed, vec![(alias, outside)]);
     }
@@ -329,7 +326,7 @@ mod tests {
     fn a_missing_directory_is_named_and_never_invented() {
         let bench = Bench::new();
         let missing = bench.root.join("not-there");
-        let roots = resolve(&bench.root, &[missing.clone()]).expect("the cwd resolves");
+        let roots = resolve(&bench.root, std::slice::from_ref(&missing)).expect("the cwd resolves");
         assert!(roots.extra_dirs.is_empty(), "nothing is granted");
         assert_eq!(roots.dropped.len(), 1);
         assert_eq!(roots.dropped[0].declared, missing);
@@ -360,7 +357,7 @@ mod tests {
         let bench = Bench::new();
         let target = bench.root.join("not-yet");
         let alias = bench.link("later", &target);
-        let roots = resolve(&bench.root, &[alias.clone()]).expect("the cwd resolves");
+        let roots = resolve(&bench.root, std::slice::from_ref(&alias)).expect("the cwd resolves");
         assert!(
             roots.extra_dirs.is_empty(),
             "a dangling alias grants nothing"
@@ -381,13 +378,13 @@ mod tests {
         let target = bench.child("before");
         let alias = bench.link("moved", &target);
         assert_eq!(
-            resolve(&bench.root, &[alias.clone()])
+            resolve(&bench.root, std::slice::from_ref(&alias))
                 .expect("resolves")
                 .extra_dirs,
             vec![target.clone()]
         );
         std::fs::rename(&target, bench.root.join("after")).expect("moved");
-        let after = resolve(&bench.root, &[alias.clone()]).expect("the cwd resolves");
+        let after = resolve(&bench.root, std::slice::from_ref(&alias)).expect("the cwd resolves");
         assert!(after.extra_dirs.is_empty(), "no root outlives its target");
         assert_eq!(after.dropped.len(), 1);
     }
@@ -398,7 +395,7 @@ mod tests {
         let bench = Bench::new();
         let file = bench.root.join("a-file");
         std::fs::write(&file, b"x").expect("a file");
-        let roots = resolve(&bench.root, &[file.clone()]).expect("the cwd resolves");
+        let roots = resolve(&bench.root, std::slice::from_ref(&file)).expect("the cwd resolves");
         assert!(roots.extra_dirs.is_empty());
         assert_eq!(roots.dropped[0].reason, "not a directory");
 

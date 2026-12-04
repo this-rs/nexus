@@ -354,10 +354,10 @@ impl ModelFacts {
         model: &str,
         probe: Option<&EndpointProbe>,
     ) -> (bool, ImageSupportSource) {
-        if let Some(probe) = probe {
-            if let Some(images) = probe.images {
-                return (images, probe.images_source);
-            }
+        if let Some(probe) = probe
+            && let Some(images) = probe.images
+        {
+            return (images, probe.images_source);
         }
         if let Some(images) = self
             .catalog
