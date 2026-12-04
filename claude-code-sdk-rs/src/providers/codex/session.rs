@@ -468,6 +468,12 @@ impl Core {
         let (approval, sandbox) = policy_axes(state.policy.mode);
         let sandbox_policy = match sandbox {
             SandboxMode::ReadOnly => SandboxPolicy::ReadOnly,
+            // INVARIANT — these are EFFECTIVE paths, resolved once at the opening
+            // (`agent::roots`, called by `CodexProvider::build`): the working directory and
+            // every extra directory it kept. A `writableRoots` entry that is a symlink ALIAS
+            // describes a path no tool ever touches, so the sandbox refuses the writes the
+            // person authorized (measured 04/12/2026: the backend's own root is a symlink).
+            // Nothing may put an unresolved path back in here.
             SandboxMode::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
                 writable_roots: if self.extra_dirs.is_empty() {
                     Vec::new()

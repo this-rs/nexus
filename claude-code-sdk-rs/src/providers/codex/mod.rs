@@ -602,7 +602,7 @@ impl CodexProvider {
 
     async fn build(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         resume: Option<String>,
     ) -> Result<Arc<dyn AgentSession>, ProviderError> {
         // Refusals that need nothing from the disk, the network or a process.
@@ -622,9 +622,22 @@ impl CodexProvider {
                 ));
             }
         }
-        if !spec.cwd.is_dir() {
-            return Err(ProviderError::invalid("cwd is not a directory"));
-        }
+        // The roots must be EFFECTIVE before a process or a sandbox description exists
+        // (MESURED 04/12/2026, audit 401bf564): this installation's own project root is a
+        // symlink (`backend` → the real tree), Codex was handed the alias, and a sandbox
+        // policy that names an alias does not describe the paths a tool writes —
+        // `thread/start` carries `cwd`, `turn/start` carries `writableRoots`, and the
+        // filesystem answers with the resolved path. The person's authorized directory then
+        // looked unwritable, and nothing said why.
+        //
+        // A working directory that cannot be resolved REFUSES the opening by name, whatever a
+        // lexical reading would have guessed (a dangling alias must not become a grant the day
+        // its target appears). An extra directory that cannot be kept is dropped and announced
+        // through the `roots_resolved` notice: never silently granted, never silently ignored.
+        let roots = crate::agent::roots::resolve(&spec.cwd, &spec.extra_dirs)
+            .map_err(|problem| ProviderError::invalid(problem.to_string()))?;
+        spec.cwd = roots.cwd.clone();
+        spec.extra_dirs = roots.extra_dirs.clone();
         // Before the credential is resolved or any process is started.
         self.checked_version().await?;
         let model = spec
@@ -662,6 +675,14 @@ impl CodexProvider {
             Ok(thread) => {
                 let (approval, sandbox) = session::policy_axes(spec.policy.mode);
                 let mut initial_events = Vec::new();
+                // Said once, at the opening: an alias was resolved, or an extra directory the
+                // host asked for is not part of this session (see `agent::roots`).
+                if let Some(data) = roots.notice_data() {
+                    initial_events.push(AgentEvent::ProviderNotice {
+                        kind: "roots_resolved".to_owned(),
+                        data,
+                    });
+                }
                 if spec.hooks.is_some() {
                     initial_events.push(AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),

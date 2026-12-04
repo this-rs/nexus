@@ -66,3 +66,53 @@ cargo test -p nexus-tools --features test-tools --lib shell::process::tests
 cargo test -p nexus-tools --features test-tools --test server_binary shell_
 cargo test -p nexus-tools --features test-tools --test server_binary an_authorized_but_absent
 ```
+
+## Roots: effective paths, without a wider perimeter (HOST-ROOTS)
+
+A session's roots are its working directory and its extra directories. A declared root is often
+an **alias**: this installation registers its own project root as a symlink. Every harness builds
+a sandbox description out of the roots it is given — Codex fills `thread/start`'s `cwd` and the
+`writableRoots` of its `turn/start` — and a policy that names an alias describes **no path a tool
+ever touches**: the filesystem answers with the resolved path, so the directory the person
+authorized looked unwritable, with nothing saying why (measured 04/12/2026, audit `401bf564`).
+
+The rule, applied once at the opening and before the first tool:
+
+| Declared | Effective | Decision |
+|---|---|---|
+| a real directory | itself | kept |
+| an alias of an existing directory (internal or external) | the directory it names | kept, **in its effective spelling**, and the person is told (`roots_resolved`, `notices`) |
+| absent, dangling alias, moved target, not a directory | — | **working directory**: refuses the opening, by name (`invalid_request`, or `root_unrepresentable` for a caller's extra directory); **extra directory offered by a workspace**: left out and said, never granted |
+| any of the above whose target is a denied place | a place no file tool may reach | refused — naming an alias must never grant its target |
+
+Resolving is **not** a widening: the effective path names the very same inode, so the perimeter
+remains exactly the directories that were declared. What the rule forbids is the opposite two
+mistakes: reading a dangling alias lexically (it would become a grant the day its target
+appears), and dropping an unresolvable root in silence (a session that quietly works in fewer
+directories than asked for).
+
+Separate axes are untouched: this decides no network access, no approval, no permission mode, no
+HOME and no environment variable — a root is a directory, nothing else. The deny list is the one
+already in force (`host_deny_paths`); it is checked **on the effective path**, which is the
+addition, never relaxed.
+
+**Where it lives.** `agent::roots` (SDK) resolves a session's roots and is called by the Codex
+adapter before any process or sandbox description exists; the backend resolves the extra
+directories it derives (workspace membership) and the ones a caller names, stores the effective
+list on the session (so opening, delegation, engine switch and resume all read the same one), and
+reports what changed in the opening's `notices`.
+
+**Verified here.** `cargo test -p nexus-claude --test codex_roots` (against `fake_codex`, no
+connection, no paid turn): the symlinked working directory reaches `thread/start` as the real
+tree and the alias never reaches the wire; `writableRoots` carries the effective working
+directory and the effective extra directories; a dangling extra directory is never a writable
+root; an unresolvable working directory refuses the opening by name before any handshake.
+Backend side: `cargo test --lib chat::envelope::tests` and the `resolve_add_dirs` tests
+(explicit alias resolved and said, dangling explicit root refused, workspace member on another
+machine left out and said, cwd never duplicated).
+
+**Not verified here.** That a real `codex app-server` sandbox then accepts the writes: the fake
+replays the protocol, it does not enforce a seatbelt profile. That end-to-end proof needs a real
+Codex instance, and stays open as a residual of HOST-ROOTS. Harnesses other than Codex are not
+changed: nexus-tools canonicalizes its own scope, and a CLI that does not resolve a root is its
+own gap to declare — the effective list this seam stores is what keeps them consistent.

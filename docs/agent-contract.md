@@ -139,6 +139,14 @@ pub struct SessionSpec {
   `<redacted:N>` et elles ne voyagent jamais sur argv (§11).
 - `EnvSpec.inherit` : noms **ajoutés** à la liste blanche de base (§11) ; `EnvSpec.set` : variables
   posées explicitement (p. ex. `PATH` enrichi). Une liste blanche seule ne suffit pas (C10).
+- `cwd` / `extra_dirs` : **chemins effectifs** (HOST-ROOTS). Un adaptateur qui construit une
+  description de bac à sable (Codex : `thread/start.cwd`, `turn/start.sandboxPolicy.writableRoots`)
+  résout les racines avant de l'écrire (`agent::roots`) : un alias ne décrit aucun chemin que les
+  outils touchent réellement, donc le répertoire autorisé paraissait non inscriptible (mesuré le
+  04/12/2026, audit `401bf564`, la racine du projet de cette installation est un lien symbolique).
+  Un `cwd` qui ne se résout pas REFUSE l'ouverture nommément ; un `extra_dirs` qui ne se résout pas
+  est écarté et ANNONCÉ (`provider_notice` `roots_resolved`), donc jamais accordé le jour où sa
+  cible apparaît. Résoudre n'élargit pas le périmètre : le chemin effectif nomme le même inode.
 - `SessionHooks` (A7), trait neutre :
   ```rust
   #[async_trait]

@@ -1,0 +1,348 @@
+//! The EFFECTIVE paths of a session's roots.
+//!
+//! A host opens a session in a directory the person named. That name is often an alias:
+//! `/Users/x/projects/po/backend` is a symlink to the real tree (measured 04/12/2026 on this
+//! very installation, and the audit `401bf564` made it a parity task). Every harness then
+//! builds a sandbox description out of the roots it is given — Codex fills `cwd` of
+//! `thread/start` and the `writableRoots` of its `turn/start`, nexus-tools canonicalizes on
+//! its own, a CLI may or may not. A sandbox policy that names an ALIAS does not describe the
+//! paths the tools actually touch: the alias resolves elsewhere, so a write to the real tree
+//! is refused although the person authorized that very directory, and a write the person did
+//! NOT authorize could pass if the alias would have resolved there.
+//!
+//! So the roots are made effective ONCE, before anything is opened:
+//!
+//! * the declared path is resolved (`canonicalize`: symlinks, `..`, case);
+//! * the resolved path names exactly the same directory (same inode) — resolving is faithful,
+//!   never a widening: it says the same place in the spelling the filesystem uses;
+//! * a root that cannot be resolved (absent, dangling, unreadable) is never invented from a
+//!   lexical guess: the working directory refuses the opening (a [`RootProblem`]), an extra
+//!   directory is dropped and REPORTED ([`Roots::dropped`], a `roots_resolved` notice) —
+//!   never silently granted, never silently ignored;
+//! * an extra directory that resolves to a file is dropped the same way.
+//!
+//! This module decides nothing about PERMISSION: it does not know the deny list, the parent
+//! envelope or the project consents. It answers "which directories did the person name, in
+//! the spelling the sandbox must use". The perimeter stays the caller's decision.
+
+use std::path::{Path, PathBuf};
+
+/// An extra directory the host asked for and that cannot be represented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedRoot {
+    /// The path as it was declared.
+    pub declared: PathBuf,
+    /// The bounded OS answer, for the notice.
+    pub reason: String,
+}
+
+/// The roots of one session, in their effective spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots {
+    /// The working directory, resolved.
+    pub cwd: PathBuf,
+    /// The extra directories that exist, resolved, in the order they were given.
+    pub extra_dirs: Vec<PathBuf>,
+    /// `(declared, effective)` for every root whose spelling changed.
+    pub renamed: Vec<(PathBuf, PathBuf)>,
+    /// Extra directories that could not be kept. Never silently granted.
+    pub dropped: Vec<DroppedRoot>,
+}
+
+impl Roots {
+    /// Whether the resolution changed anything worth telling the host about.
+    pub fn changed(&self) -> bool {
+        !self.dropped.is_empty() || !self.renamed.is_empty()
+    }
+
+    /// The `roots_resolved` notice payload: what was renamed and what was dropped. Empty when
+    /// nothing changed (`None`).
+    pub fn notice_data(&self) -> Option<serde_json::Value> {
+        if !self.changed() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "renamed": self
+                .renamed
+                .iter()
+                .map(|(declared, effective)| {
+                    serde_json::json!({
+                        "declared": declared.display().to_string(),
+                        "effective": effective.display().to_string(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "dropped": self
+                .dropped
+                .iter()
+                .map(|root| {
+                    serde_json::json!({
+                        "declared": root.declared.display().to_string(),
+                        "reason": root.reason,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }))
+    }
+}
+
+/// Why a session cannot be opened with the working directory it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootProblem {
+    /// The working directory does not resolve (absent, dangling link, unreadable).
+    CwdUnresolvable {
+        /// The path the host wrote.
+        declared: String,
+        /// The bounded OS answer.
+        reason: String,
+    },
+    /// The working directory resolves, but it is not a directory.
+    CwdNotADirectory {
+        /// The path the host wrote.
+        declared: String,
+    },
+}
+
+impl std::fmt::Display for RootProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CwdUnresolvable { declared, reason } => write!(
+                f,
+                "the session's working directory '{declared}' cannot be resolved ({reason}): \
+                 the sandbox cannot represent a directory that is not there"
+            ),
+            Self::CwdNotADirectory { declared } => write!(
+                f,
+                "the session's working directory '{declared}' is not a directory"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RootProblem {}
+
+/// Resolve the roots of a session: see the module documentation.
+///
+/// The working directory is mandatory (a [`RootProblem`] refuses the opening); extra
+/// directories are optional and are dropped when they cannot be represented.
+pub fn resolve(cwd: &Path, extra_dirs: &[PathBuf]) -> Result<Roots, RootProblem> {
+    let effective_cwd =
+        std::fs::canonicalize(cwd).map_err(|error| RootProblem::CwdUnresolvable {
+            declared: cwd.display().to_string(),
+            reason: error.to_string(),
+        })?;
+    if !effective_cwd.is_dir() {
+        return Err(RootProblem::CwdNotADirectory {
+            declared: cwd.display().to_string(),
+        });
+    }
+    // `/var` and `/tmp` are themselves symlinks on macOS: a temporary directory can be
+    // rewritten without the person having named any alias. That rename is kept out of the
+    // notice (it is the same directory, spelled as the filesystem spells it) but the path
+    // itself is always the effective one.
+    let leaf_was_a_link = std::fs::symlink_metadata(cwd)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    let mut roots = Roots {
+        cwd: effective_cwd.clone(),
+        extra_dirs: Vec::new(),
+        renamed: Vec::new(),
+        dropped: Vec::new(),
+    };
+    if effective_cwd != cwd && leaf_was_a_link {
+        roots
+            .renamed
+            .push((cwd.to_path_buf(), effective_cwd.clone()));
+    }
+    for dir in extra_dirs {
+        match std::fs::canonicalize(dir) {
+            Ok(effective) if effective.is_dir() => {
+                if effective != *dir {
+                    let leaf_was_a_link = std::fs::symlink_metadata(dir)
+                        .map(|meta| meta.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if leaf_was_a_link {
+                        roots.renamed.push((dir.clone(), effective.clone()));
+                    }
+                }
+                roots.extra_dirs.push(effective);
+            },
+            Ok(_) => roots.dropped.push(DroppedRoot {
+                declared: dir.clone(),
+                reason: "not a directory".to_owned(),
+            }),
+            Err(error) => roots.dropped.push(DroppedRoot {
+                declared: dir.clone(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temporary tree, and symlinks that survive the test.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let root = dir.path().canonicalize().expect("resolvable");
+            Self { _dir: dir, root }
+        }
+
+        fn child(&self, name: &str) -> PathBuf {
+            let path = self.root.join(name);
+            std::fs::create_dir_all(&path).expect("a directory");
+            path
+        }
+
+        fn link(&self, name: &str, target: &Path) -> PathBuf {
+            let path = self.root.join(name);
+            std::os::unix::fs::symlink(target, &path).expect("a symlink");
+            path
+        }
+    }
+
+    /// THE DEFECT (measured 04/12/2026, audit `401bf564`): the host's own root is a
+    /// symlink, and the harness was handed the alias. The sandbox then names a path that no
+    /// tool ever touches, so a write to the authorized tree is refused.
+    #[test]
+    fn a_symlinked_working_directory_resolves_to_the_tree_it_names() {
+        let bench = Bench::new();
+        let real = bench.child("real");
+        let alias = bench.link("alias", &real);
+        let roots = resolve(&alias, &[]).expect("resolves");
+        assert_eq!(roots.cwd, real, "the harness is given the real tree");
+        assert_eq!(
+            roots.renamed,
+            vec![(alias, real)],
+            "the alias is said, never substituted silently"
+        );
+        assert_eq!(
+            roots
+                .notice_data()
+                .and_then(|data| data["renamed"].as_array().cloned()),
+            Some(vec![serde_json::json!({
+                "declared": roots.renamed[0].0.display().to_string(),
+                "effective": roots.renamed[0].1.display().to_string(),
+            })])
+        );
+    }
+
+    /// An alias whose target is OUTSIDE the directory that holds it: resolved, and said. The
+    /// resolution does not grant anything by itself — the caller still decides whether that
+    /// directory is authorized; what it must never do is hand a sandbox a path that resolves
+    /// elsewhere.
+    #[test]
+    fn an_external_alias_is_resolved_and_reported() {
+        let bench = Bench::new();
+        let outside = bench.child("elsewhere");
+        let alias = bench.link("escape", &outside);
+        let roots = resolve(&bench.root, &[alias.clone()]).expect("resolves");
+        assert_eq!(roots.extra_dirs, vec![outside.clone()]);
+        assert_eq!(roots.renamed, vec![(alias, outside)]);
+    }
+
+    /// A directory that is not there. An extra directory is dropped AND said; the working
+    /// directory refuses the opening before anything runs.
+    #[test]
+    fn a_missing_directory_is_named_and_never_invented() {
+        let bench = Bench::new();
+        let missing = bench.root.join("not-there");
+        let roots = resolve(&bench.root, &[missing.clone()]).expect("the cwd resolves");
+        assert!(roots.extra_dirs.is_empty(), "nothing is granted");
+        assert_eq!(roots.dropped.len(), 1);
+        assert_eq!(roots.dropped[0].declared, missing);
+        assert!(roots.notice_data().is_some());
+
+        let refused = resolve(&missing, &[]).expect_err("the cwd refuses");
+        assert!(matches!(refused, RootProblem::CwdUnresolvable { .. }));
+        assert!(refused.to_string().contains("not-there"));
+    }
+
+    /// A DANGLING alias: today it reads as a lexically innocent path and would become a grant
+    /// the day the target appears. It is dropped, and never kept as a root.
+    #[test]
+    fn a_dangling_alias_is_dropped_not_kept_for_later() {
+        let bench = Bench::new();
+        let target = bench.root.join("not-yet");
+        let alias = bench.link("later", &target);
+        let roots = resolve(&bench.root, &[alias.clone()]).expect("the cwd resolves");
+        assert!(
+            roots.extra_dirs.is_empty(),
+            "a dangling alias grants nothing"
+        );
+        assert_eq!(roots.dropped.len(), 1);
+        assert_eq!(roots.dropped[0].declared, alias);
+
+        let refused = resolve(&alias, &[]).expect_err("a dangling cwd refuses");
+        assert!(matches!(refused, RootProblem::CwdUnresolvable { .. }));
+    }
+
+    /// A target that MOVED: the alias resolves while the target is there, and stops resolving
+    /// after it moved. The same alias never silently keeps the old grant.
+    #[test]
+    fn a_moved_target_stops_resolving() {
+        let bench = Bench::new();
+        let target = bench.child("before");
+        let alias = bench.link("moved", &target);
+        assert_eq!(
+            resolve(&bench.root, &[alias.clone()])
+                .expect("resolves")
+                .extra_dirs,
+            vec![target.clone()]
+        );
+        std::fs::rename(&target, bench.root.join("after")).expect("moved");
+        let after = resolve(&bench.root, &[alias.clone()]).expect("the cwd resolves");
+        assert!(after.extra_dirs.is_empty(), "no root outlives its target");
+        assert_eq!(after.dropped.len(), 1);
+    }
+
+    /// A file where a directory was asked for.
+    #[test]
+    fn a_file_is_not_a_root() {
+        let bench = Bench::new();
+        let file = bench.root.join("a-file");
+        std::fs::write(&file, b"x").expect("a file");
+        let roots = resolve(&bench.root, &[file.clone()]).expect("the cwd resolves");
+        assert!(roots.extra_dirs.is_empty());
+        assert_eq!(roots.dropped[0].reason, "not a directory");
+
+        let refused = resolve(&file, &[]).expect_err("a file refuses");
+        assert!(matches!(refused, RootProblem::CwdNotADirectory { .. }));
+    }
+
+    /// The system's own temporary prefix is a symlink on macOS (`/var` → `/private/var`):
+    /// the path is still made effective, but nobody named an alias, so nothing is announced.
+    #[test]
+    fn a_rewritten_temporary_prefix_is_not_announced() {
+        let bench = Bench::new();
+        let roots = resolve(&bench.root, &[bench.child("plain")]).expect("resolves");
+        assert!(
+            roots.renamed.is_empty(),
+            "no alias was named: {}",
+            roots.root_strings()
+        );
+        assert!(roots.notice_data().is_none());
+    }
+
+    impl Roots {
+        fn root_strings(&self) -> String {
+            format!(
+                "cwd={} extra={:?}",
+                self.cwd.display(),
+                self.extra_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            )
+        }
+    }
+}

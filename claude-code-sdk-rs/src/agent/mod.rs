@@ -32,6 +32,7 @@ pub mod policy;
 pub mod quota;
 pub mod registry;
 pub mod resume;
+pub mod roots;
 pub mod spec;
 
 pub use capabilities::{
@@ -57,6 +58,7 @@ pub use registry::{
     SecurityGate,
 };
 pub use resume::{ResumeFingerprint, ResumeIncompatible, ResumeToken};
+pub use roots::{DroppedRoot, RootProblem, Roots};
 pub use spec::{
     CancelOutcome, CancelScope, CompactOutcome, CompactionDirective, CompactionInfo, EnvSpec,
     HookReply, HookVerdict, InputBlock, InterruptOutcome, InterruptScope, Lineage, McpServerSpec,
