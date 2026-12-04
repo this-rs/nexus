@@ -2322,7 +2322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_prefers_the_environment_variable() {
         let _email = EnvGuard::set("ANTHROPIC_USER_EMAIL", "someone@example.invalid");
         let (transport, handle) = ScriptedTransport::new();
@@ -2342,7 +2342,7 @@ mod tests {
     /// `/status` prompt whose answer is accepted only if it mentions the account.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_accepts_a_status_reply_that_mentions_the_account() {
         let home = tempfile::tempdir().expect("temp home");
         let _email = EnvGuard::unset("ANTHROPIC_USER_EMAIL");
@@ -2394,7 +2394,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_rejects_a_status_reply_about_anything_else() {
         let home = tempfile::tempdir().expect("temp home");
         let _email = EnvGuard::unset("ANTHROPIC_USER_EMAIL");
@@ -2437,7 +2437,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_rejects_a_turn_with_no_assistant_text_at_all() {
         let home = tempfile::tempdir().expect("temp home");
         let _email = EnvGuard::unset("ANTHROPIC_USER_EMAIL");
@@ -2469,7 +2469,7 @@ mod tests {
     /// of looping forever on it.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_propagates_a_stream_error() {
         let home = tempfile::tempdir().expect("temp home");
         let _email = EnvGuard::unset("ANTHROPIC_USER_EMAIL");
@@ -2554,7 +2554,7 @@ mod tests {
     /// config answers and the `/status` prompt is never sent.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn get_account_info_falls_back_to_the_claude_config() {
         let home = tempfile::tempdir().expect("temp home");
         let _email = EnvGuard::unset("ANTHROPIC_USER_EMAIL");
@@ -2646,7 +2646,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn read_claude_config_returns_none_when_no_config_exists() {
         let home = tempfile::tempdir().expect("temp home");
         let _home = EnvGuard::set("HOME", &home.path().display().to_string());
@@ -2656,7 +2656,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn read_claude_config_prefers_the_xdg_location_and_the_email_field() {
         let home = tempfile::tempdir().expect("temp home");
         let _home = EnvGuard::set("HOME", &home.path().display().to_string());
@@ -2686,7 +2686,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn read_claude_config_falls_back_to_the_user_field_in_the_dot_directory() {
         let home = tempfile::tempdir().expect("temp home");
         let _home = EnvGuard::set("HOME", &home.path().display().to_string());
@@ -2705,7 +2705,7 @@ mod tests {
     /// skipped silently rather than reported as an error.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(claude_home_env)]
+    #[serial_test::serial]
     async fn read_claude_config_skips_unusable_files() {
         let home = tempfile::tempdir().expect("temp home");
         let _home = EnvGuard::set("HOME", &home.path().display().to_string());
