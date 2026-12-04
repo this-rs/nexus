@@ -461,6 +461,7 @@ impl LaunchContext {
     /// launch cwd for relative entries); an unknown name comes back bare so spawn reports
     /// `NotFound`. This is what the adapters use to FREEZE the harness binary before the preflight
     /// and the app-server run it, so the MCP env cannot swap it (review of 094da84e).
+    #[cfg(feature = "provider-codex")]
     pub(crate) fn resolve_program(&self, program: &OsStr, policy: &EnvPolicy) -> PathBuf {
         resolve_program_in(program, policy, self)
     }

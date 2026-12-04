@@ -83,6 +83,13 @@ async fn relative_paths_share_preflight_and_open_cwd_and_query_uses_the_same_res
 }
 
 #[tokio::test]
+async fn discovery_resolves_relative_path_entries_against_the_launch_cwd() {
+    for constructor in ["new", "async", "print", "query"] {
+        isolated_case(&format!("discovery:{constructor}")).await;
+    }
+}
+
+#[tokio::test]
 async fn a_missing_configured_name_neither_falls_back_nor_downloads_or_probes() {
     isolated_case("missing").await;
 }
@@ -119,9 +126,12 @@ async fn configured_cli_boundary_child() {
     };
     let root = PathBuf::from(root);
     let case = std::env::var("NEXUS_CLI_BOUNDARY_CASE").unwrap();
+    let (discovery, case) = case
+        .strip_prefix("discovery:")
+        .map_or((false, case.as_str()), |name| (true, name));
     let (relative, constructor) = case
         .strip_prefix("relative:")
-        .map_or((false, case.as_str()), |name| (true, name));
+        .map_or((false, case), |name| (true, name));
     let transcript = if constructor == "query" {
         Transcript::new()
     } else {
@@ -161,6 +171,9 @@ async fn configured_cli_boundary_child() {
         .env("NEXUS_MCP_CANARY", "invented-test-token")
         .env_policy(EnvPolicy::allowlist().with_home(root.join("home")))
         .build();
+    if discovery {
+        options.cli_path = None;
+    }
     if constructor == "missing" {
         options.auto_download_cli = true;
         assert_config_error(SubprocessTransport::new(options.clone()));
@@ -256,19 +269,6 @@ async fn configured_cli_boundary_child() {
             expected,
             "both CLI identity AND env-based interpreter must use A exactly once"
         );
-        let expected_program = std::fs::canonicalize(root.join("a/bin/claude")).unwrap();
-        for phase in expected
-            .iter()
-            .map(|value| value.strip_prefix("A:").unwrap())
-        {
-            let program = std::fs::read_to_string(root.join(format!("program.{phase}")))
-                .expect("the env interpreter must record the CLI shim path before shifting it");
-            assert_eq!(
-                std::fs::canonicalize(program.trim()).unwrap(),
-                expected_program,
-                "the actual CLI shim must be A, not a B shim using A's interpreter"
-            );
-        }
         let cwd = std::fs::canonicalize(root.join("a")).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("cwd.open"))
@@ -295,6 +295,19 @@ async fn configured_cli_boundary_child() {
                     .trim()
                     .is_empty(),
                 "the preflight must never copy secret-bearing session env"
+            );
+        }
+        let expected_program = std::fs::canonicalize(root.join("a/bin/claude")).unwrap();
+        for phase in expected
+            .iter()
+            .map(|value| value.strip_prefix("A:").unwrap())
+        {
+            let program = std::fs::read_to_string(root.join(format!("program.{phase}")))
+                .expect("the env interpreter must record the CLI shim path before shifting it");
+            assert_eq!(
+                std::fs::canonicalize(program.trim()).unwrap(),
+                expected_program,
+                "the actual CLI shim must be A, not a B shim using A's interpreter"
             );
         }
     }

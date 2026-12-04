@@ -808,6 +808,22 @@ impl LocalCliContext {
         command
     }
 
+    fn find_name(&self, name: &Path) -> Option<PathBuf> {
+        // `which_in` uses its cwd argument for a program containing a separator,
+        // NOT for relative PATH entries. Freeze those entries against the child's
+        // cwd ourselves so lookup cannot accidentally select the service's CLI.
+        let path = self.lookup.path()?;
+        let directories = std::env::split_paths(path).map(|directory| {
+            if directory.is_absolute() {
+                directory
+            } else {
+                self.cwd.join(directory)
+            }
+        });
+        let absolute_path = std::env::join_paths(directories).ok()?;
+        which::which_in(name, Some(absolute_path), &self.cwd).ok()
+    }
+
     fn explicit_cli(&self, path: &Path) -> Result<PathBuf> {
         if path.is_absolute() {
             return Ok(path.to_owned());
@@ -815,7 +831,7 @@ impl LocalCliContext {
         if path.file_name() != Some(path.as_os_str()) {
             return Ok(std::path::absolute(self.cwd.join(path))?);
         }
-        which::which_in(path, self.lookup.path(), &self.cwd).map_err(|_| {
+        self.find_name(path).ok_or_else(|| {
             SdkError::ConfigError(format!(
                 "Configured Claude CLI {:?} was not found on the launch PATH; refusing another CLI",
                 path
@@ -905,7 +921,7 @@ fn resolve_cli_path_in(
     }
     // The operator's PATH — the one the child carries — before the machine's own.
     let context = context.expect("local options have a launch context");
-    if let Some(path) = context.lookup.path() {
+    if context.lookup.path().is_some() {
         #[cfg(unix)]
         let names: &[&str] = &["claude", "claude-code"];
         #[cfg(windows)]
@@ -919,7 +935,7 @@ fn resolve_cli_path_in(
         // A relative PATH entry is resolved against the LAUNCH cwd (the child runs there), not
         // the server's process cwd which `which_in` would otherwise use.
         for &name in names {
-            if let Ok(found) = which::which_in(name, Some(path), &context.cwd) {
+            if let Some(found) = context.find_name(Path::new(name)) {
                 debug!(
                     "Found Claude CLI on the operator PATH at: {}",
                     found.display()
