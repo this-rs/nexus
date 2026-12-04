@@ -29,7 +29,17 @@ fn executable(path: &Path, body: &str) {
 
 async fn isolated_case(case: &str) {
     let root = tempfile::tempdir().unwrap();
-    for sub in ["a/bin", "b/bin", "home", "xdg"] {
+    let a_name = if case.starts_with("colon:") {
+        "a:colon"
+    } else {
+        "a"
+    };
+    for sub in [
+        format!("{a_name}/bin"),
+        "b/bin".into(),
+        "home".into(),
+        "xdg".into(),
+    ] {
         std::fs::create_dir_all(root.path().join(sub)).unwrap();
     }
     // Only the child mutates its own PATH. Other tests cannot race this process's env.
@@ -90,6 +100,16 @@ async fn discovery_resolves_relative_path_entries_against_the_launch_cwd() {
 }
 
 #[tokio::test]
+async fn a_colon_in_the_launch_cwd_does_not_change_the_configured_or_discovered_cli() {
+    for constructor in ["new", "async", "with_path", "print", "query"] {
+        isolated_case(&format!("colon:{constructor}")).await;
+    }
+    for constructor in ["new", "async", "print", "query"] {
+        isolated_case(&format!("colon:discovery:{constructor}")).await;
+    }
+}
+
+#[tokio::test]
 async fn a_missing_configured_name_neither_falls_back_nor_downloads_or_probes() {
     isolated_case("missing").await;
 }
@@ -125,10 +145,13 @@ async fn configured_cli_boundary_child() {
         return;
     };
     let root = PathBuf::from(root);
-    let case = std::env::var("NEXUS_CLI_BOUNDARY_CASE").unwrap();
+    let case_name = std::env::var("NEXUS_CLI_BOUNDARY_CASE").unwrap();
+    let (a_name, case) = case_name
+        .strip_prefix("colon:")
+        .map_or(("a", case_name.as_str()), |name| ("a:colon", name));
     let (discovery, case) = case
         .strip_prefix("discovery:")
-        .map_or((false, case.as_str()), |name| (true, name));
+        .map_or((false, case), |name| (true, name));
     let (relative, constructor) = case
         .strip_prefix("relative:")
         .map_or((false, case), |name| (true, name));
@@ -144,7 +167,9 @@ async fn configured_cli_boundary_child() {
         .build();
     let wire = fake.options();
     for marker in ["A", "B"] {
-        let bin = root.join(if marker == "A" { "a/bin" } else { "b/bin" });
+        let bin = root
+            .join(if marker == "A" { a_name } else { "b" })
+            .join("bin");
         executable(
             &bin.join("nexus-cli-runtime"),
             &runtime(&root, marker, &wire),
@@ -166,7 +191,7 @@ async fn configured_cli_boundary_child() {
     };
     let mut options = ClaudeCodeOptions::builder()
         .cli_path(requested)
-        .cwd(root.join("a"))
+        .cwd(root.join(a_name))
         .env("PATH", "bin:/usr/bin:/bin")
         .env("NEXUS_MCP_CANARY", "invented-test-token")
         .env_policy(EnvPolicy::allowlist().with_home(root.join("home")))
@@ -269,7 +294,7 @@ async fn configured_cli_boundary_child() {
             expected,
             "both CLI identity AND env-based interpreter must use A exactly once"
         );
-        let cwd = std::fs::canonicalize(root.join("a")).unwrap();
+        let cwd = std::fs::canonicalize(root.join(a_name)).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("cwd.open"))
                 .unwrap()
@@ -297,7 +322,7 @@ async fn configured_cli_boundary_child() {
                 "the preflight must never copy secret-bearing session env"
             );
         }
-        let expected_program = std::fs::canonicalize(root.join("a/bin/claude")).unwrap();
+        let expected_program = std::fs::canonicalize(root.join(a_name).join("bin/claude")).unwrap();
         for phase in expected
             .iter()
             .map(|value| value.strip_prefix("A:").unwrap())

@@ -809,19 +809,23 @@ impl LocalCliContext {
     }
 
     fn find_name(&self, name: &Path) -> Option<PathBuf> {
-        // `which_in` uses its cwd argument for a program containing a separator,
-        // NOT for relative PATH entries. Freeze those entries against the child's
-        // cwd ourselves so lookup cannot accidentally select the service's CLI.
+        // `which_in` only rebases the PROGRAM against cwd, not relative PATH
+        // entries. Search absolute candidates in PATH order, retaining which's
+        // executable/PATHEXT checks. Do not join the absolute directories back
+        // into a PATH: a valid Unix cwd may itself contain the ':' separator.
         let path = self.lookup.path()?;
-        let directories = std::env::split_paths(path).map(|directory| {
-            if directory.is_absolute() {
+        for directory in std::env::split_paths(path) {
+            let directory = if directory.is_absolute() {
                 directory
             } else {
                 self.cwd.join(directory)
+            };
+            let candidate = directory.join(name);
+            if let Ok(found) = which::which_in(candidate, None::<&std::ffi::OsStr>, &self.cwd) {
+                return Some(found);
             }
-        });
-        let absolute_path = std::env::join_paths(directories).ok()?;
-        which::which_in(name, Some(absolute_path), &self.cwd).ok()
+        }
+        None
     }
 
     fn explicit_cli(&self, path: &Path) -> Result<PathBuf> {
