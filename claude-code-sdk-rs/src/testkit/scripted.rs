@@ -31,8 +31,8 @@ use crate::agent::{
     CancelScope, Capabilities, CompactionInfo, CompactionPhase, CompactionTrigger, Cost, CostBasis,
     EventStream, HealthStatus, HookPoint, HookPointLimit, HookSupport, InterruptOutcome,
     InterruptScope, ModelInfo, PermissionDecision, PolicyMode, ProviderError, ProviderHealth,
-    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec, StopReason,
-    ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput, Usage,
+    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec,
+    StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput, Usage,
     hooks_not_supported_data,
 };
 

@@ -1608,7 +1608,6 @@ async fn open_and_resume_refuse_a_codex_older_than_the_minimum_like_health_does(
     }
 }
 
-
 /// `send_turn` under a deadline: a turn that deadlocks (the blocked path re-entering
 /// the state lock, for instance) must fail the test, not hang the CI.
 async fn send_bounded(session: &dyn AgentSession, input: TurnInput) -> Vec<AgentEvent> {
@@ -1617,6 +1616,22 @@ async fn send_bounded(session: &dyn AgentSession, input: TurnInput) -> Vec<Agent
         .expect("send_turn returns (a deadlock would hang the test)")
         .expect("send_turn");
     collect(stream).await
+}
+
+/// Writes a transcript into `dir`, copying the pieces it includes from the repo's
+/// session directory (the fake splices `include`s from the transcript's own directory).
+fn staged_transcript(dir: &Path, name: &str, lines: &[&str]) -> PathBuf {
+    for piece in [
+        "prelude.jsonl",
+        "turn1_start.jsonl",
+        "turn1_text.jsonl",
+        "turn1_end.jsonl",
+    ] {
+        let _ = std::fs::copy(sessions_dir().join(piece), dir.join(piece));
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, lines.join("\n") + "\n").expect("the transcript is written");
+    path
 }
 
 // ---------------------------------------------------------------------------
@@ -1679,7 +1694,11 @@ async fn a_blocked_prompt_sends_no_turn_start() {
     });
     let mut spec = staging.spec("plain");
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
     let events = send_bounded(&*session, TurnInput::text("go")).await;
     assert!(
         staging.requests("turn/start").is_empty(),
@@ -1729,7 +1748,11 @@ async fn the_session_and_prompt_context_reach_the_first_turn_input() {
     });
     let mut spec = staging.spec("plain");
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
     let _ = send_bounded(&*session, TurnInput::text("go")).await;
     let starts = staging.requests("turn/start");
     assert_eq!(starts.len(), 1, "one turn, one `turn/start`: {starts:?}");
@@ -1758,7 +1781,11 @@ async fn a_permission_ask_notifies_the_hook_once() {
     let hooks = Arc::new(LifecycleHooks::default());
     let mut spec = staging.spec("permission_accordee");
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
     let mut stream = session
         .send_turn(TurnInput::text("go"))
         .await
@@ -1804,7 +1831,11 @@ async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
     });
     let mut spec = staging.spec("plain");
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
 
     let events = send_bounded(&*session, TurnInput::text("go")).await;
     let notices: Vec<&str> = events
@@ -1829,9 +1860,15 @@ async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
     // The slot was released: the next turn is accepted (and blocked again), never
     // answered `TurnInProgress`.
     let again = send_bounded(&*session, TurnInput::text("go again")).await;
-    assert!(matches!(done(&again), AgentEvent::Done { num_turns: 0, .. }));
+    assert!(matches!(
+        done(&again),
+        AgentEvent::Done { num_turns: 0, .. }
+    ));
     assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
-    assert!(staging.requests("turn/start").is_empty(), "still no turn/start");
+    assert!(
+        staging.requests("turn/start").is_empty(),
+        "still no turn/start"
+    );
     let _ = session.close().await;
 }
 
@@ -1849,7 +1886,11 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
     });
     let mut spec = staging.spec("plain");
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
 
     let sending = {
         let session = Arc::clone(&session);
@@ -1940,7 +1981,11 @@ async fn the_session_start_context_is_consumed_once_even_when_the_turn_started_f
         custom.display().to_string(),
     );
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
 
     let _ = send_bounded(&*session, TurnInput::text("go")).await;
     let _ = send_bounded(&*session, TurnInput::text("again")).await;
@@ -1987,6 +2032,11 @@ async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() 
             r#"{"op":"notify","method":"turn/started","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
             r#"{"op":"notify","method":"item/completed","params":{"threadId":"thr_fake1","turnId":"turn_d1","item":{"type":"agentMessage","id":"msg_d1","text":"one"}}}"#,
             r#"{"op":"notify","method":"turn/completed","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"completed","items":[],"error":null}}}"#,
+            // A BARRIER, not a delay: the client's inbox is ordered, so its answer to
+            // this request proves the terminal above was already routed. The test waits
+            // for that answer in the record (never a sleep).
+            r#"{"op":"server_request","id":"sync-1","method":"fake/sync","params":{}}"#,
+            r#"{"op":"await_response","id":"sync-1"}"#,
             wait.as_str(),
             r#"{"op":"reply","name":"t1","result":{"turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
             r#"{"op":"expect","method":"turn/start","reply":{"turn":{"id":"turn_2","status":"inProgress","items":[],"error":null}}}"#,
@@ -2005,7 +2055,11 @@ async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() 
         custom.display().to_string(),
     );
     spec.hooks = Some(hooks.clone());
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
 
     let first = {
         let session = Arc::clone(&session);
@@ -2017,7 +2071,25 @@ async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() 
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The terminal arrived; the answer has not. The owner still holds the admission.
+    // The terminal was ROUTED before the client answered the sync request (ordered
+    // inbox): the check below is about the ownership, not about a terminal still in
+    // flight — on a build without `owner_pending`, the slot would already be free.
+    let mut synced = false;
+    for _ in 0..400 {
+        if staging
+            .recorded()
+            .iter()
+            .any(|entry| entry["kind"] == "response" && entry["id"] == "sync-1")
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(synced, "the terminal must be routed before the sync answer");
+
+    // The terminal is processed; the `turn/start` answer is not. The owner still holds
+    // the admission.
     let early = tokio::time::timeout(
         Duration::from_secs(5),
         session.send_turn(TurnInput::text("too early")),
@@ -2036,11 +2108,17 @@ async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() 
         .expect("the task did not panic")
         .expect("the first turn is accepted");
     let events = collect(stream).await;
-    assert!(matches!(done(&events), AgentEvent::Done { .. }), "{events:?}");
+    assert!(
+        matches!(done(&events), AgentEvent::Done { .. }),
+        "{events:?}"
+    );
 
     // The owner resolved: a REAL second turn runs, and its input carries no START-CTX.
     let second = send_bounded(&*session, TurnInput::text("again")).await;
-    assert!(matches!(done(&second), AgentEvent::Done { .. }), "{second:?}");
+    assert!(
+        matches!(done(&second), AgentEvent::Done { .. }),
+        "{second:?}"
+    );
     let starts = staging.requests("turn/start");
     assert_eq!(starts.len(), 2, "one turn per admission: {starts:?}");
     let second_input: Vec<&str> = starts[1]["params"]["input"]
@@ -2081,7 +2159,11 @@ async fn a_malformed_deferred_answer_closes_the_session_without_admitting_anothe
         "FAKE_CODEX_TRANSCRIPT".to_owned(),
         custom.display().to_string(),
     );
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
     let first = {
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
@@ -2145,7 +2227,11 @@ async fn a_cancel_never_precedes_the_turn_it_cancels() {
         "FAKE_CODEX_TRANSCRIPT".to_owned(),
         custom.display().to_string(),
     );
-    let session = staging.provider().open(spec).await.expect("the session opens");
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
     let sending = {
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })

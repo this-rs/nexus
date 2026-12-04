@@ -87,7 +87,14 @@ dès qu'un point est servi (voir §5, dépendance de pin).
   réponse `turn/start` tardive (valide, malformée ou en timeout) ne peut donc ni s'appliquer à un
   tour plus récent, ni rejouer `START-CTX`. Le terminal ferme le flux ; seul le propriétaire rend le
   créneau, consomme le contexte (une fois, pour son `seq`) et, sur issue **indéterminée**, ferme la
-  session (`dispatch_outcome_unknown`) quand plus aucun tour n'a pu être admis. Un `send_turn` **abandonné** ne libère pas le créneau : ni après l'écriture, ni
+  session (`dispatch_outcome_unknown`) quand plus aucun tour n'a pu être admis. La preuve ne repose
+  pas sur une latence : le faux émet `turn/completed` **puis** une requête serveur (`fake/sync`) que
+  le client n'acquitte qu'après avoir traité l'inbox dans l'ordre — le test attend cet acquittement
+  avant d'exiger `TurnInProgress`. Sans `owner_pending`, le créneau serait déjà libre à cet instant.
+- **Ce que le test ACP ne prouve pas** : son `send_turn` rend la main dès que `session/prompt` est
+  **écrit**, donc « réponse différée » n'est pas « écriture abandonnée ». Le test ACP vérifie qu'une
+  réponse **en attente** tient le créneau et que le tour suivant démarre propre, sans rejouer le
+  contexte ; l'abandon pendant l'écriture demanderait une contre-pression sur stdin (non construit). Un `send_turn` **abandonné** ne libère pas le créneau : ni après l'écriture, ni
   pendant une réponse `turn/start` **différée** (le faux annonce `turn/started`, retient sa réponse
   sur un fichier-sentinelle) — un second `send_turn` reste `TurnInProgress` et n'ouvre pas un second
   tour ; seul le terminal du tour réel libère. Une issue **indéterminée** du dispatch (timeout,

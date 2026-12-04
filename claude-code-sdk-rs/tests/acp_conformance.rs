@@ -22,8 +22,9 @@ use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, Capabilities, CostBasis, EventStream,
     HealthStatus, HookReply, HookSupport, InterruptScope, McpServerSpec, ModelPrice,
     NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo, ProviderError,
-    ProviderKind, ResumeToken, SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo, StopReason,
-    SubagentSupport, SystemPromptMode, SystemPromptSpec, ToolCategory, ToolPolicy, TurnInput,
+    ProviderKind, ResumeToken, SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo,
+    StopReason, SubagentSupport, SystemPromptMode, SystemPromptSpec, ToolCategory, ToolPolicy,
+    TurnInput,
 };
 use nexus_claude::providers::acp::wire;
 use nexus_claude::providers::acp::{AcpConfig, AcpProvider, SUPPORTED_PROTOCOL_VERSION};
@@ -2089,7 +2090,6 @@ fn the_matrix_says_fake_acp_is_verified_for_exactly_what_the_suite_proves() {
     );
 }
 
-
 /// `send_turn` under a deadline: a turn that deadlocks (the blocked path re-entering
 /// the state lock, for instance) must fail the test, not hang the CI.
 async fn send_bounded(session: &dyn AgentSession, input: TurnInput) -> Vec<AgentEvent> {
@@ -2232,7 +2232,11 @@ async fn the_session_and_prompt_context_reach_the_first_prompt() {
         .expect("the session opens");
     let _ = send_bounded(&*session, TurnInput::text("go")).await;
     let prompts = staging.requests("session/prompt");
-    assert_eq!(prompts.len(), 1, "one turn, one `session/prompt`: {prompts:?}");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "one turn, one `session/prompt`: {prompts:?}"
+    );
     let texts = text_blocks(&prompts[0]["params"]["prompt"]);
     assert_eq!(
         texts,
@@ -2334,7 +2338,10 @@ async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
     assert!(staging.requests("session/prompt").is_empty());
 
     let again = send_bounded(&*session, TurnInput::text("go again")).await;
-    assert!(matches!(done(&again), AgentEvent::Done { num_turns: 0, .. }));
+    assert!(matches!(
+        done(&again),
+        AgentEvent::Done { num_turns: 0, .. }
+    ));
     assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
     assert!(
         staging.requests("session/prompt").is_empty(),
@@ -2422,29 +2429,30 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
     let _ = session.close().await;
 }
 
-/// HOOKS-PARITE: an abandoned `send_turn` keeps the slot while the deferred
-/// `session/prompt` answer is outstanding, and the ownership is released only by its
-/// owner: the next admission is a REAL second turn, with no `START-CTX` replay.
+/// HOOKS-PARITE: ACP's `send_ordered` returns once the prompt is WRITTEN, so this test
+/// does NOT claim an abandoned write (that would need stdin backpressure). It proves
+/// what it can: while the prompt's answer is outstanding the slot is held (no second
+/// prompt, no replay), and after the answer a REAL second turn starts without
+/// `START-CTX`.
 #[tokio::test]
-async fn an_abandoned_send_keeps_the_slot_until_its_owner_resolves() {
+async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
     let staging = Staging::new();
     for piece in ["prelude.jsonl", "handshake.jsonl", "turn1_start.jsonl"] {
-        let _ = std::fs::copy(
-            sessions_dir().join(piece),
-            staging.cwd.path().join(piece),
-        );
+        let _ = std::fs::copy(sessions_dir().join(piece), staging.cwd.path().join(piece));
     }
     let gate = staging.cwd.path().join("reply-now");
-    let wait = format!(r#"{{"op":"wait_file","path":"{}"}}"#, gate.display());
     let custom = staging.cwd.path().join("deferred_two_turns.jsonl");
     std::fs::write(
         &custom,
         [
             r#"{"op":"include","file":"prelude.jsonl"}"#.to_owned(),
             r#"{"op":"include","file":"turn1_start.jsonl"}"#.to_owned(),
-            wait,
+            // The sentinel is a signal, not a delay: the test releases the answer when it
+            // has proved what it wanted.
+            r#"{"op":"wait_file","env":"FAKE_ACP_GATE"}"#.to_owned(),
             r#"{"op":"reply","to":"p1","result":{"stopReason":"end_turn"}}"#.to_owned(),
-            r#"{"op":"expect","method":"session/prompt","reply":{"stopReason":"end_turn"}}"#.to_owned(),
+            r#"{"op":"expect","method":"session/prompt","reply":{"stopReason":"end_turn"}}"#
+                .to_owned(),
         ]
         .join("\n")
             + "\n",
@@ -2459,6 +2467,9 @@ async fn an_abandoned_send_keeps_the_slot_until_its_owner_resolves() {
         "FAKE_ACP_TRANSCRIPT".to_owned(),
         custom.display().to_string(),
     );
+    spec.env
+        .set
+        .insert("FAKE_ACP_GATE".to_owned(), gate.display().to_string());
     spec.hooks = Some(hooks.clone());
     let session = staging
         .learned_provider()
@@ -2466,23 +2477,14 @@ async fn an_abandoned_send_keeps_the_slot_until_its_owner_resolves() {
         .open(spec)
         .await
         .expect("the session opens");
-    let sending = {
-        let session = Arc::clone(&session);
-        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
-    };
-    for _ in 0..400 {
-        if !staging.requests("session/prompt").is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        !staging.requests("session/prompt").is_empty(),
-        "the prompt reached the agent"
-    );
-    sending.abort();
-    let _ = sending.await;
 
+    let stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.send_turn(TurnInput::text("go")),
+    )
+    .await
+    .expect("send_turn answers")
+    .expect("the first prompt is written");
     let early = tokio::time::timeout(
         Duration::from_secs(5),
         session.send_turn(TurnInput::text("too early")),
@@ -2491,13 +2493,26 @@ async fn an_abandoned_send_keeps_the_slot_until_its_owner_resolves() {
     .expect("send_turn answers");
     assert!(
         matches!(early, Err(ProviderError::TurnInProgress)),
-        "an unanswered prompt still holds the slot"
+        "an outstanding answer holds the slot"
+    );
+    assert_eq!(
+        staging.requests("session/prompt").len(),
+        1,
+        "no second prompt while the first answer is outstanding"
     );
 
     std::fs::write(&gate, b"go").expect("the gate is written");
-    // The owner resolves, and a REAL second turn is admitted with a clean context.
+    let events = collect(stream).await;
+    assert!(
+        matches!(done(&events), AgentEvent::Done { .. }),
+        "{events:?}"
+    );
+
     let second = send_bounded(&*session, TurnInput::text("again")).await;
-    assert!(matches!(done(&second), AgentEvent::Done { .. }), "{second:?}");
+    assert!(
+        matches!(done(&second), AgentEvent::Done { .. }),
+        "{second:?}"
+    );
     let prompts = staging.requests("session/prompt");
     assert_eq!(prompts.len(), 2, "one prompt per admission: {prompts:?}");
     let texts = text_blocks(&prompts[1]["params"]["prompt"]);

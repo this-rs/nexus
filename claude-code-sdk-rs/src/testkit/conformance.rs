@@ -39,13 +39,13 @@ use super::scripted::{Script, ScriptedProvider, Step, steps};
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, BackgroundTask, BackgroundTaskKind,
     BackgroundTaskStatus, CancelScope, Capabilities, CompactionDirective, CompactionInfo,
-    CompactionPhase, CompactionTrigger, CostBasis, DeltaKind, EventStream, HookPoint, HookPointLimit,
-    HookReply, HookSupport, HookVerdict, InputBlock, InterruptScope, McpServerSpec, ModelInfo,
-    NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo, ProviderError,
-    ProviderKind, QuestionAnswer, QuestionAnswerItem, QuestionReply, ReasoningEffort, ResumeToken,
-    SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo, StopInfo, StopReason, SubagentSupport,
-    SubagentStopInfo, ToolCallInfo, ToolCategory, ToolPolicy, ToolResultInfo, TurnContext,
-    TurnDirective, TurnInput,
+    CompactionPhase, CompactionTrigger, CostBasis, DeltaKind, EventStream, HookPoint,
+    HookPointLimit, HookReply, HookSupport, HookVerdict, InputBlock, InterruptScope, McpServerSpec,
+    ModelInfo, NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo,
+    ProviderError, ProviderKind, QuestionAnswer, QuestionAnswerItem, QuestionReply,
+    ReasoningEffort, ResumeToken, SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo,
+    StopInfo, StopReason, SubagentStopInfo, SubagentSupport, ToolCallInfo, ToolCategory,
+    ToolPolicy, ToolResultInfo, TurnContext, TurnDirective, TurnInput,
 };
 
 /// Longest wait for one step of a scenario: an answer to a call, the next event

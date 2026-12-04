@@ -706,9 +706,7 @@ impl Core {
         let _gate = self.wire_gate.lock().await;
         let turn_id = {
             let state = self.lock();
-            if state.turn_seq != seq
-                || state.turn.is_none()
-                || state.dispatch != Dispatch::Written
+            if state.turn_seq != seq || state.turn.is_none() || state.dispatch != Dispatch::Written
             {
                 return Ok(());
             }
@@ -724,6 +722,7 @@ impl Core {
             .await
             .map(|_| ())
     }
+}
 
 enum OutOfBandNext {
     Event(Box<AgentEvent>),
@@ -946,8 +945,7 @@ impl AgentSession for CodexSession {
                 state.model.clone()
             };
             slot.disarm();
-            self.core
-                .stopped_turn(&sink, StopCause::Interrupted, model);
+            self.core.stopped_turn(&sink, StopCause::Interrupted, model);
             drop(sink);
             return Ok(Box::pin(
                 tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),

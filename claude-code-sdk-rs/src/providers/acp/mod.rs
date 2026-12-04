@@ -570,7 +570,11 @@ impl AcpProvider {
                 // beside the system prompt's leading block.
                 let mut pending_session_context = None;
                 if let Some(hooks) = &hooks {
-                    let source = if resume.is_some() { "resume" } else { "startup" };
+                    let source = if resume.is_some() {
+                        "resume"
+                    } else {
+                        "startup"
+                    };
                     let info = crate::agent::SessionStartInfo::new(source);
                     match tokio::time::timeout(session::HOOK_TIMEOUT, hooks.session_start(&info))
                         .await

@@ -653,9 +653,7 @@ impl Core {
         let _gate = self.wire_gate.lock().await;
         let pending: Vec<PendingAsk> = {
             let mut state = self.lock();
-            if state.turn_seq != seq
-                || state.turn.is_none()
-                || state.dispatch != Dispatch::Written
+            if state.turn_seq != seq || state.turn.is_none() || state.dispatch != Dispatch::Written
             {
                 return Ok(());
             }
@@ -673,6 +671,7 @@ impl Core {
         .map_err(|_| ProviderError::protocol("cancel parameters"))?;
         self.process.notify("session/cancel", params).await
     }
+}
 
 enum OutOfBandNext {
     Event(Box<AgentEvent>),
@@ -874,8 +873,7 @@ impl AgentSession for AcpSession {
                 }
             }
             slot.disarm();
-            self.core
-                .stopped_turn(&sink, StopCause::Interrupted);
+            self.core.stopped_turn(&sink, StopCause::Interrupted);
             drop(sink);
             return Ok(Box::pin(
                 tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
