@@ -2001,9 +2001,19 @@ const FAKE_ACP_BARE: &[&str] = &[
     "cost",
     "context_window",
     "images_source",
-    // Proven by `hors_tour` (the notice's `honored` IS what the capability serves) and by
-    // the three lifecycle tests (session_start's context, the blocked prompt, one
-    // notification per ask): present, not a fallback.
+    // Granular proofs, one per claim this field makes:
+    // - the declaration itself: `hors_tour` (the notice's `honored` equals
+    //   `serves_hook` point by point, so a served point cannot be declared absent);
+    // - `session_start` served: `the_session_and_prompt_context_reach_the_first_prompt`
+    //   (START-CTX opens the first prompt) and
+    //   `the_session_start_context_is_consumed_once…` on Codex;
+    // - `user_prompt_submit` served: `a_blocked_prompt_sends_no_session_prompt` (blocked
+    //   ⇒ no prompt, `done { num_turns: 0 }`) and
+    //   `a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot`;
+    // - `notification` served: `a_permission_ask_notifies_the_hook_once`;
+    // - `before_stop` / `before_subagent_stop` NOT served: named `not_carried` by the
+    //   same `hors_tour` partition.
+    // Present and exercised, therefore bare — not a fallback.
     "hook_points",
 ];
 
@@ -2493,6 +2503,19 @@ async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
     .await
     .expect("send_turn answers")
     .expect("the first prompt is written");
+    // The fake records when it READS the request, and a successful `write` does not prove
+    // it has read: wait for the record (a real synchronization) BEFORE observing the slot,
+    // so the refusal below is about a prompt the agent really holds.
+    let mut prompts = staging.requests("session/prompt");
+    for _ in 0..400 {
+        if !prompts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        prompts = staging.requests("session/prompt");
+    }
+    assert_eq!(prompts.len(), 1, "the first prompt reached the agent");
+
     let early = tokio::time::timeout(
         Duration::from_secs(5),
         session.send_turn(TurnInput::text("too early")),
@@ -2503,20 +2526,10 @@ async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
         matches!(early, Err(ProviderError::TurnInProgress)),
         "an outstanding answer holds the slot"
     );
-    // The fake records when it READS the request: wait for that record (a real
-    // synchronization), never assume the scheduler has run it.
-    let mut prompts = staging.requests("session/prompt");
-    for _ in 0..400 {
-        if !prompts.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        prompts = staging.requests("session/prompt");
-    }
     assert_eq!(
-        prompts.len(),
+        staging.requests("session/prompt").len(),
         1,
-        "the first prompt reached the agent, and no second one while the answer is outstanding"
+        "no second prompt while the first answer is outstanding"
     );
 
     std::fs::write(&gate, b"go").expect("the gate is written");
