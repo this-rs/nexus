@@ -2483,9 +2483,8 @@ async fn an_abandoned_send_keeps_the_slot_until_the_turn_ends() {
     let _ = session.close().await;
 }
 
-/// HOOKS-PARITE: a cancel never precedes the prompt it cancels. The interrupt is issued
-/// after the fake saw the prompt on the wire: the record must show the prompt first, the
-/// cancel second (or no cancel at all).
+/// HOOKS-PARITE: a cancel never precedes the prompt it cancels, and it is actually sent
+/// (a silent drop is not a pass). The record proves the prompt first, the cancel second.
 #[tokio::test]
 async fn a_cancel_never_precedes_the_prompt_it_cancels() {
     let staging = Staging::new();
@@ -2505,19 +2504,29 @@ async fn a_cancel_never_precedes_the_prompt_it_cancels() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    session.interrupt(InterruptScope::Turn).await.expect("interrupt");
+    session
+        .interrupt(InterruptScope::Turn)
+        .await
+        .expect("interrupt");
     let _ = tokio::time::timeout(Duration::from_secs(5), sending).await;
 
-    let order: Vec<String> = staging
-        .recorded()
-        .into_iter()
-        .filter(|entry| entry["kind"] == "in")
-        .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
-        .collect();
+    let mut order: Vec<String> = Vec::new();
+    for _ in 0..400 {
+        order = staging
+            .recorded()
+            .into_iter()
+            .filter(|entry| entry["kind"] == "in")
+            .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
+            .collect();
+        if order.iter().any(|method| method == "session/cancel") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let prompt = order.iter().position(|method| method == "session/prompt");
     let cancel = order.iter().position(|method| method == "session/cancel");
-    if let (Some(prompt), Some(cancel)) = (prompt, cancel) {
-        assert!(prompt < cancel, "cancel before the prompt: {order:?}");
-    }
+    assert!(prompt.is_some(), "the prompt was written: {order:?}");
+    assert!(cancel.is_some(), "the cancel was sent: {order:?}");
+    assert!(prompt < cancel, "cancel before the prompt: {order:?}");
     let _ = session.close().await;
 }

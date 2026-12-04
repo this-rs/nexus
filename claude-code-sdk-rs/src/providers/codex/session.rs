@@ -145,6 +145,10 @@ pub(crate) struct State {
     /// even if the `send_turn` future is gone, so the slot can only be released by a
     /// proven refusal or the turn's own terminal.
     dispatch: Dispatch,
+    /// A dispatch owner has not resolved yet. Its turn's stream may ALREADY be closed (the
+    /// terminal arrived before the `turn/start` answer): admission stays refused until the
+    /// owner resolves, so a late answer can never land on a newer turn.
+    owner_pending: bool,
     stop: Option<StopCause>,
     /// What `session_start` added for the model, delivered with the first turn.
     session_context: Option<String>,
@@ -212,6 +216,9 @@ pub(crate) struct Core {
     wake: Notify,
     turn_known: Notify,
     ask_seq: AtomicU64,
+    /// Serializes the writes that decide WHO owns the wire: the dispatch of a turn and a
+    /// cancel. Never held across a hook (a hook can take as long as its timeout).
+    wire_gate: tokio::sync::Mutex<()>,
 }
 
 /// Everything `open` / `resume` hand over to build a session.
@@ -254,6 +261,7 @@ impl Core {
             turn_id: None,
             turn_seq: 0,
             dispatch: Dispatch::Idle,
+            owner_pending: false,
             stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
@@ -282,6 +290,7 @@ impl Core {
             wake: Notify::new(),
             turn_known: Notify::new(),
             ask_seq: AtomicU64::new(1),
+            wire_gate: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(pump(Arc::clone(&core), inbound));
         core
@@ -381,6 +390,7 @@ impl Core {
             state.turn = None;
             state.turn_id = None;
             state.dispatch = Dispatch::Idle;
+            state.owner_pending = false;
             state.stop = None;
             state.pending.clear();
         }
@@ -689,31 +699,20 @@ impl Core {
         }
     }
 
-    async fn request_interrupt(&self) -> Result<(), ProviderError> {
-        // Nothing was dispatched yet (the turn is still inside its hook): no turn id can
-        // exist, and waiting five seconds for one would only delay the answer.
-        {
+    /// Cancels the turn of `seq`, under the wire gate: the interrupt may only follow the
+    /// `turn/start` it cancels, and only while THAT turn still holds the slot. A late
+    /// interrupt (the turn ended, or a newer one started) does nothing.
+    async fn request_interrupt(&self, seq: u64) -> Result<(), ProviderError> {
+        let _gate = self.wire_gate.lock().await;
+        let turn_id = {
             let state = self.lock();
-            if state.dispatch != Dispatch::Written {
+            if state.turn_seq != seq
+                || state.turn.is_none()
+                || state.dispatch != Dispatch::Written
+            {
                 return Ok(());
             }
-        }
-        // The turn id is known from the `turn/start` answer; wait briefly for the
-        // `turn/started` notification in the rare case the stream was read first.
-        let turn_id = {
-            let waiting = self.turn_known.notified();
-            tokio::pin!(waiting);
-            waiting.as_mut().enable();
-            if let Some(id) = self.lock().turn_id.clone() {
-                id
-            } else if tokio::time::timeout(Duration::from_secs(5), waiting)
-                .await
-                .is_ok()
-            {
-                self.lock().turn_id.clone().ok_or(ProviderError::Closed)?
-            } else {
-                return Err(ProviderError::Timeout { after_ms: 5000 });
-            }
+            state.turn_id.clone().ok_or(ProviderError::Closed)?
         };
         let params = serde_json::to_value(TurnInterruptParams {
             thread_id: self.thread_id.clone(),
@@ -725,7 +724,6 @@ impl Core {
             .await
             .map(|_| ())
     }
-}
 
 enum OutOfBandNext {
     Event(Box<AgentEvent>),
@@ -849,7 +847,7 @@ impl AgentSession for CodexSession {
             if state.closed {
                 return Err(ProviderError::Closed);
             }
-            if state.turn.is_some() {
+            if state.turn.is_some() || state.owner_pending {
                 return Err(ProviderError::TurnInProgress);
             }
             if input.has_images()
@@ -934,6 +932,7 @@ impl AgentSession for CodexSession {
                     });
                 }
                 state.dispatch = Dispatch::Writing;
+                state.owner_pending = true;
                 (false, Some(params))
             }
         };
@@ -966,6 +965,7 @@ impl AgentSession for CodexSession {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
                     state.dispatch = Dispatch::Idle;
+                    state.owner_pending = false;
                 }
                 return Err(ProviderError::protocol("turn parameters"));
             },
@@ -979,14 +979,21 @@ impl AgentSession for CodexSession {
         {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
-                let outcome = core
-                    .process
-                    .request_classified("turn/start", params, REQUEST_TIMEOUT)
-                    .await;
+                // The dispatch write takes the wire gate: a cancel can never be written
+                // before the turn it cancels. The gate is dropped before any cancel path
+                // (which takes it again).
+                let outcome = {
+                    let _gate = core.wire_gate.lock().await;
+                    core.process
+                        .request_classified("turn/start", params, REQUEST_TIMEOUT)
+                        .await
+                };
                 let turn_id = match outcome {
                     Ok(result) => match serde_json::from_value::<TurnStartResult>(result) {
                         Ok(result) => result.turn.id,
                         // The server answered, we cannot read the id: the turn may exist.
+                        // No newer turn could have been admitted (ownership was pending),
+                        // so closing here corrupts nobody — it refuses the next admission.
                         Err(_) => {
                             core.close_indeterminate("turn/start", "malformed result")
                                 .await;
@@ -997,22 +1004,24 @@ impl AgentSession for CodexSession {
                         },
                     },
                     // A proven refusal (a JSON-RPC error) or a request that never left: no
-                    // turn exists, so the slot is ours to release.
+                    // turn exists, so the ownership — and the slot, if still ours — go back.
                     Err((error, super::transport::RequestFailure::Refused))
                     | Err((error, super::transport::RequestFailure::NotWritten)) => {
-                        let mut state = core.lock();
-                        if state.turn_seq == seq {
-                            state.turn = None;
-                            state.turn_id = None;
-                            state.dispatch = Dispatch::Idle;
+                        {
+                            let mut state = core.lock();
+                            if state.turn_seq == seq {
+                                state.turn = None;
+                                state.turn_id = None;
+                                state.dispatch = Dispatch::Idle;
+                            }
+                            state.owner_pending = false;
                         }
                         let _ = answered.send(Err(error));
                         return;
                     },
                     // A timeout, a dead reader or a partial write: the server may be
-                    // running the turn whose answer was lost. Closing the session is the
-                    // only safe answer — admitting another turn on this slot would mix two
-                    // turns nobody can account for.
+                    // running the turn whose answer was lost. Closing is the only safe
+                    // answer, and no newer turn was admitted while we owned the dispatch.
                     Err((error, super::transport::RequestFailure::Indeterminate)) => {
                         core.close_indeterminate("turn/start", &error.to_string())
                             .await;
@@ -1020,28 +1029,29 @@ impl AgentSession for CodexSession {
                         return;
                     },
                 };
-                let stop = {
+                let (alive, stop) = {
                     let mut state = core.lock();
-                    if state.turn_seq == seq {
-                        // The turn ran (or runs): its input carried the context, so it is
-                        // consumed exactly once per turn, whatever told us the id — the
-                        // pump's `turn/started` may have set it, and the turn may even have
-                        // completed before this answer.
-                        state.session_context = None;
-                        if state.turn.is_some() {
-                            if state.turn_id.is_none() {
-                                state.turn_id = Some(turn_id);
-                            }
-                            state.dispatch = Dispatch::Written;
+                    // The turn ran: its input carried the context, so it is consumed
+                    // exactly once — even when the turn's terminal arrived before this
+                    // answer and its stream is already closed.
+                    state.session_context = None;
+                    let alive = state.turn_seq == seq && state.turn.is_some();
+                    if alive {
+                        if state.turn_id.is_none() {
+                            state.turn_id = Some(turn_id);
                         }
+                        state.dispatch = Dispatch::Written;
                     }
-                    state.stop
+                    // The ownership ends here: admission is open again, for a turn that
+                    // starts with a clean slot.
+                    state.owner_pending = false;
+                    (alive, if alive { state.stop } else { None })
                 };
                 core.turn_known.notify_waiters();
-                // An interrupt that arrived while the request was in flight: the turn now
-                // exists, so this is where it is cancelled.
+                // An interrupt that arrived while the request was in flight and whose turn
+                // is still alive: the cancel is tied to THIS seq (never to a newer turn).
                 if stop.is_some() {
-                    let _ = core.request_interrupt().await;
+                    let _ = core.request_interrupt(seq).await;
                 }
                 if let Some(after_ms) = core.turn_timeout_ms {
                     let core = Arc::clone(&core);
@@ -1056,7 +1066,7 @@ impl AgentSession for CodexSession {
                             active
                         };
                         if active {
-                            let _ = core.request_interrupt().await;
+                            let _ = core.request_interrupt(seq).await;
                         }
                     });
                 }
@@ -1080,7 +1090,7 @@ impl AgentSession for CodexSession {
         decision: PermissionDecision,
     ) -> Result<(), ProviderError> {
         self.core.usable()?;
-        let (rpc_id, answer, interrupt) = {
+        let (rpc_id, answer, interrupt, seq) = {
             let mut state = self.core.lock();
             let Some(pending) = state.pending.get(request_id) else {
                 return Err(ProviderError::invalid(
@@ -1094,13 +1104,15 @@ impl AgentSession for CodexSession {
             }
             let (answer, interrupt) = answer_for(&pending.kind, &pending.scopes, &decision)?;
             let rpc_id = pending.rpc_id.clone();
+            let seq = state.turn_seq;
             state.pending.remove(request_id);
-            (rpc_id, answer, interrupt)
+            (rpc_id, answer, interrupt, seq)
         };
         self.core.process.respond(&rpc_id, answer).await?;
         if interrupt {
-            // A denial that stops the turn: best effort, the answer is already sent.
-            let _ = self.core.request_interrupt().await;
+            // A denial that stops the turn it belongs to (never a newer one): best effort,
+            // the answer is already sent.
+            let _ = self.core.request_interrupt(seq).await;
         }
         Ok(())
     }
@@ -1118,13 +1130,13 @@ impl AgentSession for CodexSession {
         if self.core.is_closed() {
             return Err(ProviderError::Closed);
         }
-        let (running, dispatch) = {
+        let (running, dispatch, seq) = {
             let mut state = self.core.lock();
             let running = state.turn.is_some();
             if running {
                 state.stop.get_or_insert(StopCause::Interrupted);
             }
-            (running, state.dispatch)
+            (running, state.dispatch, state.turn_seq)
         };
         if !running {
             return Ok(InterruptOutcome::default());
@@ -1136,7 +1148,7 @@ impl AgentSession for CodexSession {
             // `turn/start` is in flight: the dispatch owner issues the interrupt once it
             // knows the turn id, so a cancel can never precede the turn.
             Dispatch::Writing => {},
-            Dispatch::Written => self.core.request_interrupt().await?,
+            Dispatch::Written => self.core.request_interrupt(seq).await?,
         }
         // `turn_only` and `turn_and_tools` stop the same things here: Codex has one
         // interruption, and no tool of its own to cut.

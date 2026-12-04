@@ -73,12 +73,21 @@ dès qu'un point est servi (voir §5, dépendance de pin).
   une demande de permission ⇒ `notification` appelée **une** fois, sans que le tour l'attende ;
   un prompt bloqué qui porte aussi un `system_message` garde l'ordre (`hook_system_message` puis
   `prompt_blocked` puis `done`) sur **le flux réservé**, et le créneau reste utilisable ensuite.
-- **Frontières de tour**, sérialisées par un tri-état `Dispatch` (`Idle` / `Writing` / `Written`) :
+- **Frontières de tour**, sérialisées par un tri-état `Dispatch` (`Idle` / `Writing` / `Written`) et
+  une **gate d'écriture** (`wire_gate`, jamais tenue à travers un hook) :
   un `interrupt` pendant `user_prompt_submit` termine le tour **sans aucun RPC** et rend le créneau ;
-  pendant `Writing`, l'annulation est **différée à l'écriture** (le propriétaire du dispatch envoie
-  `turn/interrupt` / `session/cancel` **après** le tour) — le test d'ordre vérifie dans
-  l'enregistrement du faux que `turn/start` (ou `session/prompt`) précède toujours l'annulation,
-  jamais l'inverse. Un `send_turn` **abandonné** ne libère pas le créneau : ni après l'écriture, ni
+  pendant `Writing`, l'annulation est **différée à l'écriture** (le propriétaire envoie
+  `turn/interrupt` / `session/cancel` **après** le tour) ; l'annulation est **liée au `seq` capturé**
+  (jamais au tour courant relu plus tard) et reprend la gate, puis revérifie `seq` + tour actif +
+  `Written` avant sa dernière écriture — un tour terminé ou un tour plus récent ne reçoit donc
+  jamais l'annulation d'un autre. Le test d'ordre (interrupt pendant que la réponse `turn/start`
+  est **différée**) exige que l'annulation existe **et** suive le tour.
+- **Ownership distinct du flux** : l'admission d'un tour est refusée tant que le propriétaire du
+  dispatch n'a pas résolu (`owner_pending`), **même si le terminal du tour est déjà arrivé** — une
+  réponse `turn/start` tardive (valide, malformée ou en timeout) ne peut donc ni s'appliquer à un
+  tour plus récent, ni rejouer `START-CTX`. Le terminal ferme le flux ; seul le propriétaire rend le
+  créneau, consomme le contexte (une fois, pour son `seq`) et, sur issue **indéterminée**, ferme la
+  session (`dispatch_outcome_unknown`) quand plus aucun tour n'a pu être admis. Un `send_turn` **abandonné** ne libère pas le créneau : ni après l'écriture, ni
   pendant une réponse `turn/start` **différée** (le faux annonce `turn/started`, retient sa réponse
   sur un fichier-sentinelle) — un second `send_turn` reste `TurnInProgress` et n'ouvre pas un second
   tour ; seul le terminal du tour réel libère. Une issue **indéterminée** du dispatch (timeout,

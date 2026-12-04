@@ -2051,24 +2051,176 @@ async fn the_session_start_context_is_consumed_once_even_when_the_turn_started_f
     let _ = session.close().await;
 }
 
-/// HOOKS-PARITE: an abandoned `send_turn` keeps the slot while the `turn/start` answer is
-/// still pending (a `turn/started` arrived, no terminal). The second call must not start a
-/// second turn; only the real turn's terminal frees the slot.
+/// HOOKS-PARITE: the turn's terminal can arrive BEFORE the deferred `turn/start`
+/// answer. The dispatch ownership is distinct from the stream: admission stays refused
+/// until the owner resolves, so a second turn cannot start (and replay `START-CTX`)
+/// while the first one's answer is still outstanding. Once resolved, a real second turn
+/// runs with a clean context.
 #[tokio::test]
-async fn an_abandoned_send_keeps_the_slot_while_the_start_answer_is_deferred() {
+async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() {
     let staging = Staging::new();
     let gate = staging._cwd.path().join("reply-now");
     let wait = format!(r#"{{"op":"wait_file","path":"{}"}}"#, gate.display());
     let custom = staged_transcript(
         staging._cwd.path(),
-        "deferred_start_answer.jsonl",
+        "terminal_before_reply.jsonl",
+        &[
+            r#"{"op":"include","file":"prelude.jsonl"}"#,
+            r#"{"op":"expect","method":"turn/start","defer":true,"defer_name":"t1"}"#,
+            r#"{"op":"notify","method":"turn/started","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
+            r#"{"op":"notify","method":"item/completed","params":{"threadId":"thr_fake1","turnId":"turn_d1","item":{"type":"agentMessage","id":"msg_d1","text":"one"}}}"#,
+            r#"{"op":"notify","method":"turn/completed","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"completed","items":[],"error":null}}}"#,
+            wait.as_str(),
+            r#"{"op":"reply","name":"t1","result":{"turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
+            r#"{"op":"expect","method":"turn/start","reply":{"turn":{"id":"turn_2","status":"inProgress","items":[],"error":null}}}"#,
+            r#"{"op":"notify","method":"turn/started","params":{"threadId":"thr_fake1","turn":{"id":"turn_2","status":"inProgress","items":[],"error":null}}}"#,
+            r#"{"op":"notify","method":"item/completed","params":{"threadId":"thr_fake1","turnId":"turn_2","item":{"type":"agentMessage","id":"msg_2","text":"two"}}}"#,
+            r#"{"op":"notify","method":"turn/completed","params":{"threadId":"thr_fake1","turn":{"id":"turn_2","status":"completed","items":[],"error":null}}}"#,
+        ],
+    );
+    let hooks = Arc::new(LifecycleHooks {
+        session_context: Some("START-CTX".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.env.set.insert(
+        "FAKE_CODEX_TRANSCRIPT".to_owned(),
+        custom.display().to_string(),
+    );
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+
+    let first = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if !staging.requests("turn/start").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The terminal arrived; the answer has not. The owner still holds the admission.
+    let early = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("too early")),
+    )
+    .await
+    .expect("send_turn answers");
+    assert!(
+        matches!(early, Err(ProviderError::TurnInProgress)),
+        "a pending owner still holds the slot"
+    );
+
+    std::fs::write(&gate, b"go").expect("the gate is written");
+    let stream = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first send answers")
+        .expect("the task did not panic")
+        .expect("the first turn is accepted");
+    let events = collect(stream).await;
+    assert!(matches!(done(&events), AgentEvent::Done { .. }), "{events:?}");
+
+    // The owner resolved: a REAL second turn runs, and its input carries no START-CTX.
+    let second = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(matches!(done(&second), AgentEvent::Done { .. }), "{second:?}");
+    let starts = staging.requests("turn/start");
+    assert_eq!(starts.len(), 2, "one turn per admission: {starts:?}");
+    let second_input: Vec<&str> = starts[1]["params"]["input"]
+        .as_array()
+        .expect("input")
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    assert!(
+        !second_input.contains(&"START-CTX"),
+        "the context is not replayed: {second_input:?}"
+    );
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: a malformed `turn/start` answer after dispatch is INDETERMINATE. No
+/// newer turn was admitted while the owner was pending, so closing the session corrupts
+/// nobody — and a later `send_turn` is refused (`Closed`), never silently admitted on an
+/// unknown slot.
+#[tokio::test]
+async fn a_malformed_deferred_answer_closes_the_session_without_admitting_another_turn() {
+    let staging = Staging::new();
+    let gate = staging._cwd.path().join("reply-now");
+    let wait = format!(r#"{{"op":"wait_file","path":"{}"}}"#, gate.display());
+    let custom = staged_transcript(
+        staging._cwd.path(),
+        "malformed_reply.jsonl",
+        &[
+            r#"{"op":"include","file":"prelude.jsonl"}"#,
+            r#"{"op":"expect","method":"turn/start","defer":true,"defer_name":"t1"}"#,
+            r#"{"op":"notify","method":"turn/started","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
+            wait.as_str(),
+            r#"{"op":"reply","name":"t1","result":{"turn":{}}}"#,
+        ],
+    );
+    let mut spec = staging.spec("plain");
+    spec.env.set.insert(
+        "FAKE_CODEX_TRANSCRIPT".to_owned(),
+        custom.display().to_string(),
+    );
+    let session = staging.provider().open(spec).await.expect("the session opens");
+    let first = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if !staging.requests("turn/start").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let early = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("too early")),
+    )
+    .await
+    .expect("send_turn answers");
+    assert!(matches!(early, Err(ProviderError::TurnInProgress)));
+
+    std::fs::write(&gate, b"go").expect("the gate is written");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the send answers")
+        .expect("the task did not panic");
+    assert!(outcome.is_err(), "a malformed answer is not a turn");
+
+    let later = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("after")),
+    )
+    .await
+    .expect("send_turn answers");
+    assert!(
+        matches!(later, Err(ProviderError::Closed)),
+        "an unknown dispatch refuses the next admission: {later:?}"
+    );
+    let _ = session.close().await;
+}
+/// HOOKS-PARITE: a cancel never precedes the turn it cancels, and is tied to ITS turn.
+/// The interrupt lands while `turn/start` is in flight (`Writing`), so the cancel must be
+/// deferred to the owner: the record proves the turn first, the cancel second.
+#[tokio::test]
+async fn a_cancel_never_precedes_the_turn_it_cancels() {
+    let staging = Staging::new();
+    let gate = staging._cwd.path().join("reply-now");
+    let wait = format!(r#"{{"op":"wait_file","path":"{}"}}"#, gate.display());
+    let custom = staged_transcript(
+        staging._cwd.path(),
+        "interrupt_while_writing.jsonl",
         &[
             r#"{"op":"include","file":"prelude.jsonl"}"#,
             r#"{"op":"expect","method":"turn/start","defer":true,"defer_name":"t1"}"#,
             r#"{"op":"notify","method":"turn/started","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
             wait.as_str(),
             r#"{"op":"reply","name":"t1","result":{"turn":{"id":"turn_d1","status":"inProgress","items":[],"error":null}}}"#,
-            r#"{"op":"notify","method":"turn/completed","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"completed","items":[],"error":null}}}"#,
+            r#"{"op":"expect","method":"turn/interrupt","reply":{}}"#,
+            r#"{"op":"notify","method":"turn/completed","params":{"threadId":"thr_fake1","turn":{"id":"turn_d1","status":"interrupted","items":[],"error":null}}}"#,
         ],
     );
     let mut spec = staging.spec("plain");
@@ -2087,86 +2239,32 @@ async fn an_abandoned_send_keeps_the_slot_while_the_start_answer_is_deferred() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(
-        !staging.requests("turn/start").is_empty(),
-        "the turn reached the provider"
-    );
-    sending.abort();
-    let _ = sending.await;
-
-    let second = tokio::time::timeout(
-        Duration::from_secs(5),
-        session.send_turn(TurnInput::text("again")),
-    )
-    .await
-    .expect("send_turn answers without waiting for the abandoned turn");
-    assert!(
-        matches!(second, Err(ProviderError::TurnInProgress)),
-        "an unanswered turn/start still holds the slot"
-    );
-    assert_eq!(
-        staging.requests("turn/start").len(),
-        1,
-        "the second call must not start a second turn"
-    );
-
-    // The deferred answer is released: the turn completes, its terminal frees the slot.
-    std::fs::write(&gate, b"go").expect("the gate is written");
-    let mut freed = false;
-    for _ in 0..400 {
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(2),
-            session.send_turn(TurnInput::text("after")),
-        )
-        .await;
-        match attempt {
-            Ok(Err(ProviderError::TurnInProgress)) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            },
-            _ => {
-                freed = true;
-                break;
-            },
-        }
-    }
-    assert!(freed, "the turn's terminal releases the slot");
-    let _ = session.close().await;
-}
-
-/// HOOKS-PARITE: a cancel never precedes the turn it cancels. The interrupt is issued
-/// after the fake saw the turn on the wire: the record must show the turn first, the
-/// cancel second (or no cancel at all).
-#[tokio::test]
-async fn a_cancel_never_precedes_the_turn_it_cancels() {
-    let staging = Staging::new();
-    let session = staging
-        .provider()
-        .open(staging.spec("interruption_en_flux"))
+    // While the answer is deferred, `dispatch` is `Writing`: the cancel is deferred.
+    session
+        .interrupt(InterruptScope::Turn)
         .await
-        .expect("the session opens");
-    let sending = {
-        let session = Arc::clone(&session);
-        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
-    };
+        .expect("interrupt");
+    std::fs::write(&gate, b"go").expect("the gate is written");
+    let _ = tokio::time::timeout(Duration::from_secs(10), sending).await;
+
+    // The cancel exists (it was not silently dropped) and follows the turn.
+    let mut order: Vec<String> = Vec::new();
     for _ in 0..400 {
-        if !staging.requests("turn/start").is_empty() {
+        order = staging
+            .recorded()
+            .into_iter()
+            .filter(|entry| entry["kind"] == "in")
+            .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
+            .collect();
+        if order.iter().any(|method| method == "turn/interrupt") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    session.interrupt(InterruptScope::Turn).await.expect("interrupt");
-    let _ = tokio::time::timeout(Duration::from_secs(5), sending).await;
-
-    let order: Vec<String> = staging
-        .recorded()
-        .into_iter()
-        .filter(|entry| entry["kind"] == "in")
-        .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
-        .collect();
     let turn = order.iter().position(|method| method == "turn/start");
     let cancel = order.iter().position(|method| method == "turn/interrupt");
-    if let (Some(turn), Some(cancel)) = (turn, cancel) {
-        assert!(turn < cancel, "cancel before the turn: {order:?}");
-    }
+    assert!(turn.is_some(), "the turn was written: {order:?}");
+    assert!(cancel.is_some(), "the deferred cancel was sent: {order:?}");
+    assert!(turn < cancel, "cancel before the turn: {order:?}");
     let _ = session.close().await;
 }
