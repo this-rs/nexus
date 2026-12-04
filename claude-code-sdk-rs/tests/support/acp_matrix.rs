@@ -72,6 +72,7 @@ pub const ACP_BEHAVIOURS: &[&str] = &[
     "images_fallback",
     "images_source",
     "hooks_fallback",
+    "hook_points",
     "subagents_fallback",
     "compaction_signal_fallback",
     "compaction_manual_fallback",

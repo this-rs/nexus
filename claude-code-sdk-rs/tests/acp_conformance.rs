@@ -2001,6 +2001,10 @@ const FAKE_ACP_BARE: &[&str] = &[
     "cost",
     "context_window",
     "images_source",
+    // Proven by `hors_tour` (the notice's `honored` IS what the capability serves) and by
+    // the three lifecycle tests (session_start's context, the blocked prompt, one
+    // notification per ask): present, not a fallback.
+    "hook_points",
 ];
 
 /// The [`Capabilities`] fields the suite proves *through their written §5
@@ -2140,6 +2144,10 @@ impl SessionHooks for LifecycleHooks {
         let mut reply = HookReply::none();
         reply.block = self.block.clone();
         reply.additional_context = self.prompt_context.clone();
+        // Also on the PROMPT point: the `hook_system_message` the test asserts on must be
+        // emitted while the turn is reserved (it reaches the returned stream), not at the
+        // session's opening where it goes out of band.
+        reply.system_message = self.system_message.clone();
         reply
     }
 
@@ -2495,10 +2503,20 @@ async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
         matches!(early, Err(ProviderError::TurnInProgress)),
         "an outstanding answer holds the slot"
     );
+    // The fake records when it READS the request: wait for that record (a real
+    // synchronization), never assume the scheduler has run it.
+    let mut prompts = staging.requests("session/prompt");
+    for _ in 0..400 {
+        if !prompts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        prompts = staging.requests("session/prompt");
+    }
     assert_eq!(
-        staging.requests("session/prompt").len(),
+        prompts.len(),
         1,
-        "no second prompt while the first answer is outstanding"
+        "the first prompt reached the agent, and no second one while the answer is outstanding"
     );
 
     std::fs::write(&gate, b"go").expect("the gate is written");

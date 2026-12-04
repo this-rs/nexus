@@ -1674,6 +1674,10 @@ impl SessionHooks for LifecycleHooks {
         let mut reply = HookReply::none();
         reply.block = self.block.clone();
         reply.additional_context = self.prompt_context.clone();
+        // Also on the PROMPT point: the `hook_system_message` the test asserts on must be
+        // emitted while the turn is reserved (it reaches the returned stream), not at the
+        // session's opening where it goes out of band.
+        reply.system_message = self.system_message.clone();
         reply
     }
 
