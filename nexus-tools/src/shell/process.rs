@@ -10,6 +10,69 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
+/// Tooling variables a trusted launcher may explicitly let shell commands inherit.
+///
+/// This is a closed list, not a way to inherit arbitrary server variables. In particular,
+/// credentials, `HOME`, shell startup hooks and loader variables are not accepted. The
+/// launcher must authorize the requested context before providing these names; a variable
+/// merely present in the MCP server's environment is not authorization to pass it on.
+pub const INHERITABLE_TOOLING_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "COLORTERM",
+    "NO_COLOR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "GOPATH",
+    "GOROOT",
+    "GOBIN",
+    "JAVA_HOME",
+    "NVM_DIR",
+    "NVM_BIN",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+    "BUN_INSTALL",
+    "PYENV_ROOT",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "HOMEBREW_PREFIX",
+    "DOCKER_HOST",
+];
+
+/// An inheritance request is outside the closed tooling list. The rejected input is never
+/// retained or displayed: a misconfigured launcher may have put a credential in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("shell environment inheritance only accepts known tooling variable names")]
+pub struct InvalidInheritedVariable;
+
 /// What the child may see of the host environment.
 #[derive(Debug, Clone)]
 pub struct EnvPolicy {
@@ -32,6 +95,30 @@ impl Default for EnvPolicy {
 }
 
 impl EnvPolicy {
+    /// Preserves context explicitly authorized by the harness through the second (shell)
+    /// environment filter. Defaults remain unchanged, and the shell keeps its own `HOME`.
+    ///
+    /// `NEXUS_TOOLS_ENV_INHERIT` is the binary's equivalent, a comma-separated list of these
+    /// names. It carries no values: a requested variable must also reach the MCP process.
+    /// Proxy URLs and other allowed values can themselves contain credentials, so callers
+    /// must authorize their contents as well; this method only validates the names.
+    pub fn with_inherited<I, S>(mut self, names: I) -> Result<Self, InvalidInheritedVariable>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for name in names {
+            let name = name.as_ref();
+            if !INHERITABLE_TOOLING_ENV.contains(&name) {
+                return Err(InvalidInheritedVariable);
+            }
+            if !self.inherit.iter().any(|existing| existing == name) {
+                self.inherit.push(name.to_owned());
+            }
+        }
+        Ok(self)
+    }
+
     /// Adds the host's git/gh credentials **explicitly** (never by inheritance): `GIT_CONFIG_GLOBAL`
     /// (the host's git config, where the commit identity and the `gh auth git-credential` helper
     /// live) and `GH_TOKEN` (the host's `gh` login), when the harness that provides them gives a
@@ -238,6 +325,81 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooling_context_is_opt_in_and_does_not_replace_home() {
+        let host = || {
+            [
+                ("SSH_AUTH_SOCK", "/fixture/agent.sock"),
+                ("HTTPS_PROXY", "http://fixture.invalid:8123"),
+                ("SSL_CERT_FILE", "/fixture/ca.pem"),
+                ("CARGO_HOME", "/fixture/cargo"),
+                ("HOME", "/host"),
+                ("GH_TOKEN", "fixture-secret"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        };
+        let default = EnvPolicy::default().build(host(), Path::new("/isolated"));
+        assert_eq!(default, [("HOME".to_owned(), "/isolated".to_owned())]);
+
+        let policy = EnvPolicy::default()
+            .with_inherited([
+                "SSH_AUTH_SOCK",
+                "HTTPS_PROXY",
+                "SSL_CERT_FILE",
+                "CARGO_HOME",
+            ])
+            .unwrap();
+        let inherited = policy.build(host(), Path::new("/isolated"));
+        assert_eq!(inherited.len(), 5);
+        assert!(
+            inherited
+                .iter()
+                .any(|(n, v)| n == "SSH_AUTH_SOCK" && v == "/fixture/agent.sock")
+        );
+        assert!(
+            inherited
+                .iter()
+                .any(|(n, v)| n == "HOME" && v == "/isolated")
+        );
+        assert!(!inherited.iter().any(|(n, _)| n == "GH_TOKEN"));
+    }
+
+    #[test]
+    fn inherited_names_are_closed_and_errors_never_echo_the_request() {
+        for rejected in [
+            "GH_TOKEN",
+            "HOME",
+            "BASH_ENV",
+            "LD_PRELOAD",
+            "UNKNOWN",
+            "TOKEN=fixture-secret",
+        ] {
+            let error = EnvPolicy::default().with_inherited([rejected]).unwrap_err();
+            assert!(!format!("{error:?} {error}").contains(rejected));
+        }
+    }
+
+    #[test]
+    fn an_absent_or_repeated_authorized_variable_adds_no_value() {
+        let policy = EnvPolicy::default()
+            .with_inherited(["SSH_AUTH_SOCK", "SSH_AUTH_SOCK", "PATH"])
+            .unwrap();
+        assert_eq!(
+            policy
+                .inherit
+                .iter()
+                .filter(|n| *n == "SSH_AUTH_SOCK")
+                .count(),
+            1
+        );
+        assert_eq!(policy.inherit.iter().filter(|n| *n == "PATH").count(), 1);
+        assert_eq!(
+            policy.build(std::iter::empty(), Path::new("/isolated")),
+            [("HOME".to_owned(), "/isolated".to_owned())]
+        );
+    }
 
     /// The explicit host-credential variables reach the command, and `HOME` stays its own.
     #[test]

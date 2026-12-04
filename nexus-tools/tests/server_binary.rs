@@ -143,6 +143,151 @@ fn unrestricted_must_be_asked_for_and_then_lists_everything() {
     );
 }
 
+/// A real MCP process and its final Bash child: the optional context survives both
+/// filters, but merely putting it in the parent environment does not grant it.
+#[test]
+fn shell_tooling_context_reaches_only_the_explicitly_authorized_session() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _fake_agent = UnixListener::bind(&socket).unwrap();
+    let ca = dir.path().join("fixture-ca.pem");
+    std::fs::write(&ca, "fixture certificate, not a credential").unwrap();
+    let cargo = dir.path().join("cargo");
+    std::fs::create_dir(&cargo).unwrap();
+    let helper = dir.path().join("fake-ssh");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+set -eu
+test "$HOME" != /fixture/host
+test -z "${GH_TOKEN-}${SERVER_SECRET_CANARY-}${NEXUS_TOOLS_ENV_INHERIT-}"
+if [ -n "${SSH_AUTH_SOCK-}" ]; then
+    test -S "$SSH_AUTH_SOCK"
+    test "$HTTPS_PROXY" = http://fixture.invalid:8123
+    test -f "$SSL_CERT_FILE"
+    test -d "$CARGO_HOME"
+    printf 'authorized-context\n'
+else
+    test -z "${HTTPS_PROXY-}${SSL_CERT_FILE-}${CARGO_HOME-}"
+    printf 'isolated-context\n'
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // The second process is deliberately given the same parent values but no grant.
+    for (grant, expected) in [(true, "authorized-context"), (false, "isolated-context")] {
+        let mut command = binary();
+        command
+            .args(["--trust-harness", "--tools", "Bash", "--cwd"])
+            .arg(dir.path())
+            .env("HOME", "/fixture/host")
+            .env("SSH_AUTH_SOCK", &socket)
+            .env("HTTPS_PROXY", "http://fixture.invalid:8123")
+            .env("SSL_CERT_FILE", &ca)
+            .env("CARGO_HOME", &cargo)
+            .env("GH_TOKEN", "fixture-credential-not-authorized")
+            .env("SERVER_SECRET_CANARY", "fixture-server-secret");
+        if grant {
+            command.env(
+                "NEXUS_TOOLS_ENV_INHERIT",
+                " SSH_AUTH_SOCK, HTTPS_PROXY, SSL_CERT_FILE, CARGO_HOME, SSH_AUTH_SOCK, ",
+            );
+        }
+        let (answers, stderr) = talk(
+            command.spawn().unwrap(),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"Bash", "arguments":{"command":"./fake-ssh", "timeout":5000}
+                }}),
+            ],
+            1,
+        );
+        assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+        assert_eq!(answers[0]["result"]["content"][0]["text"], expected);
+        for forbidden in ["fixture-credential-not-authorized", "fixture-server-secret"] {
+            assert!(!serde_json::to_string(&answers).unwrap().contains(forbidden));
+            assert!(!stderr.contains(forbidden));
+        }
+    }
+}
+
+#[test]
+fn shell_inheritance_rejects_credentials_and_home_without_echoing_input() {
+    for request in [
+        "HOME",
+        "GH_TOKEN",
+        "BASH_ENV",
+        "TOKEN=fixture-credential-7c1d",
+    ] {
+        let output = binary()
+            .args(["--trust-harness", "--tools", "Bash"])
+            .env("NEXUS_TOOLS_ENV_INHERIT", request)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid NEXUS_TOOLS_ENV_INHERIT"));
+        assert!(!stderr.contains(request), "request was echoed: {stderr}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn an_authorized_but_absent_shell_variable_is_not_invented() {
+    let (answers, _) = talk(
+        binary()
+            .args(["--trust-harness", "--tools", "Bash"])
+            .env("NEXUS_TOOLS_ENV_INHERIT", "SSH_AUTH_SOCK")
+            .spawn()
+            .unwrap(),
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"Bash", "arguments":{"command":"test -z \"${SSH_AUTH_SOCK-}\" && printf absent", "timeout":5000}
+            }}),
+        ],
+        1,
+    );
+    assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+    assert_eq!(answers[0]["result"]["content"][0]["text"], "absent");
+}
+
+#[test]
+fn a_shell_context_grant_cannot_be_shared_with_http_clients() {
+    let output = binary()
+        .args(["--listen", "127.0.0.1:0"])
+        .env("NEXUS_TOOLS_ENV_INHERIT", "SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("one harness session over stdio, not --listen"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_non_utf8_shell_inheritance_request_is_rejected_without_echoing_it() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let output = binary()
+        .args(["--trust-harness", "--tools", "Bash"])
+        .env(
+            "NEXUS_TOOLS_ENV_INHERIT",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid NEXUS_TOOLS_ENV_INHERIT: expected tooling names"));
+    assert!(!stderr.contains('\u{fffd}'));
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn a_bad_or_expired_profile_token_refuses_to_start() {
     let output = binary()
@@ -390,6 +535,7 @@ fn capabilities_say_what_the_build_carries() {
     assert_eq!(caps["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(caps["tls"], cfg!(feature = "tls"));
     assert_eq!(caps["obscura"], cfg!(feature = "obscura"));
+    assert_eq!(caps["shell_env_inherit"], true);
 }
 
 // Without the feature, `nexus-tools obscura …` says so instead of running anything
