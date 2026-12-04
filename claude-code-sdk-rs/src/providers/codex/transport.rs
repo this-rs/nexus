@@ -79,7 +79,6 @@ pub struct Launch {
 
 type Waiting = oneshot::Sender<Result<Value, RpcError>>;
 
-/// A running `codex app-server`.
 /// How a request ended, when the difference matters (see
 /// [`Process::request_classified`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +92,7 @@ pub enum RequestFailure {
     Indeterminate,
 }
 
+/// A running `codex app-server`.
 pub struct Process {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<i64, Waiting>>,

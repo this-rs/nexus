@@ -946,7 +946,7 @@ impl AgentSession for AcpSession {
                     let _ = answered.send(Err(error));
                     return;
                 }
-                let (alive, stop) = {
+                let stop = {
                     let mut state = core.lock();
                     // The prompt was written: what it carried is consumed exactly once,
                     // even when the turn's terminal arrived before we got here.
@@ -958,7 +958,7 @@ impl AgentSession for AcpSession {
                     }
                     // The ownership ends here: admission is open again.
                     state.owner_pending = false;
-                    (alive, if alive { state.stop } else { None })
+                    if alive { state.stop } else { None }
                 };
                 // An interrupt that arrived while the prompt was in flight and whose turn
                 // is still alive: the cancel is tied to THIS seq.

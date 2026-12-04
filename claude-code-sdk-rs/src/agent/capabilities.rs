@@ -62,13 +62,22 @@ pub enum HookSupport {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum HookPoint {
+    /// Before a tool runs: the hook may inject, replace the input or deny.
     BeforeTool,
+    /// After a tool ran: the hook's text follows the result in the same turn.
     AfterTool,
+    /// Before a compaction: the hook's text joins the summary instructions.
     BeforeCompaction,
+    /// Once, before the session's first turn.
     SessionStart,
+    /// Before the prompt reaches the model: the hook may block the turn and add context.
     UserPromptSubmit,
+    /// Right before a turn concludes: a block would keep it going.
     BeforeStop,
+    /// Right before a sub-agent's turn concludes.
     BeforeSubagentStop,
+    /// An observation only: the harness tells the host a person is awaited; nothing comes
+    /// back, and the turn does not wait for it.
     Notification,
 }
 
@@ -119,10 +128,15 @@ impl HookPoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HookPoints {
+    /// `session_start` is called once, before the first turn.
     pub session_start: bool,
+    /// `user_prompt_submit` is called before the request; a block sends none.
     pub user_prompt_submit: bool,
+    /// `before_stop` is called at the end of a turn.
     pub before_stop: bool,
+    /// `before_subagent_stop` is called at the end of a sub-agent's turn.
     pub before_subagent_stop: bool,
+    /// `notification` is called (never awaited) when a call waits for a person.
     pub notification: bool,
 }
 

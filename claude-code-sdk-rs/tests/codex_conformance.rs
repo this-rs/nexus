@@ -1181,7 +1181,10 @@ async fn model_and_policy_changes_apply_from_the_next_turn() {
         matches!(event, AgentEvent::Delta { .. })
     })
     .await;
-    session.interrupt(InterruptScope::TurnOnly).await.unwrap();
+    session
+        .interrupt(InterruptScope::TurnOnlyOnly)
+        .await
+        .unwrap();
     collect(stream).await;
     let params = &staging.requests("turn/start")[0]["params"];
     assert_eq!(params["model"], "gpt-other");
@@ -1321,7 +1324,7 @@ async fn one_turn_at_a_time_and_nothing_else_is_sent_for_the_refused_one() {
         Some(ProviderError::TurnInProgress)
     );
     let outcome = session
-        .interrupt(InterruptScope::TurnAndTools)
+        .interrupt(InterruptScope::TurnOnlyAndTools)
         .await
         .unwrap();
     assert!(outcome.turn_interrupted);
@@ -1906,7 +1909,7 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
 
     let started = std::time::Instant::now();
     session
-        .interrupt(InterruptScope::Turn)
+        .interrupt(InterruptScope::TurnOnly)
         .await
         .expect("interrupt");
     assert!(
@@ -2209,7 +2212,7 @@ async fn a_malformed_deferred_answer_closes_the_session_without_admitting_anothe
     .expect("send_turn answers");
     assert!(
         matches!(later, Err(ProviderError::Closed)),
-        "an unknown dispatch refuses the next admission: {later:?}"
+        "an unknown dispatch refuses the next admission"
     );
     let _ = session.close().await;
 }
@@ -2256,7 +2259,7 @@ async fn a_cancel_never_precedes_the_turn_it_cancels() {
     }
     // While the answer is deferred, `dispatch` is `Writing`: the cancel is deferred.
     session
-        .interrupt(InterruptScope::Turn)
+        .interrupt(InterruptScope::TurnOnly)
         .await
         .expect("interrupt");
     std::fs::write(&gate, b"go").expect("the gate is written");

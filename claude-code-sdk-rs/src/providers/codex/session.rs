@@ -1027,7 +1027,7 @@ impl AgentSession for CodexSession {
                         return;
                     },
                 };
-                let (alive, stop) = {
+                let stop = {
                     let mut state = core.lock();
                     // The turn ran: its input carried the context, so it is consumed
                     // exactly once — even when the turn's terminal arrived before this
@@ -1043,7 +1043,7 @@ impl AgentSession for CodexSession {
                     // The ownership ends here: admission is open again, for a turn that
                     // starts with a clean slot.
                     state.owner_pending = false;
-                    (alive, if alive { state.stop } else { None })
+                    if alive { state.stop } else { None }
                 };
                 core.turn_known.notify_waiters();
                 // An interrupt that arrived while the request was in flight and whose turn

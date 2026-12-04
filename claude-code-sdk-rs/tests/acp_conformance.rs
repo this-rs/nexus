@@ -815,7 +815,10 @@ async fn a_cancelled_turn_answers_the_pending_permission_cancelled_then_sends_se
         matches!(e, AgentEvent::PermissionAsk { .. })
     })
     .await;
-    let outcome = session.interrupt(InterruptScope::TurnOnly).await.unwrap();
+    let outcome = session
+        .interrupt(InterruptScope::TurnOnlyOnly)
+        .await
+        .unwrap();
     assert!(outcome.turn_interrupted);
     let events = collect(stream).await;
     assert_eq!(stop_of(&events), StopReason::Interrupted);
@@ -887,7 +890,10 @@ async fn interrupt_sends_session_cancel_and_the_turn_ends_when_the_agent_says_ca
     let staging = Staging::new();
     let session = staging.open("interruption_en_flux").await;
     // Outside a turn: nothing to cancel, nothing sent.
-    let idle = session.interrupt(InterruptScope::TurnOnly).await.unwrap();
+    let idle = session
+        .interrupt(InterruptScope::TurnOnlyOnly)
+        .await
+        .unwrap();
     assert!(!idle.turn_interrupted);
     assert!(staging.requests("session/cancel").is_empty());
 
@@ -902,7 +908,7 @@ async fn interrupt_sends_session_cancel_and_the_turn_ends_when_the_agent_says_ca
         Some(ProviderError::TurnInProgress)
     );
     let outcome = session
-        .interrupt(InterruptScope::TurnAndTools)
+        .interrupt(InterruptScope::TurnOnlyAndTools)
         .await
         .unwrap();
     assert!(outcome.turn_interrupted);
@@ -2384,7 +2390,7 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
     assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1, "the hook ran");
 
     session
-        .interrupt(InterruptScope::Turn)
+        .interrupt(InterruptScope::TurnOnly)
         .await
         .expect("interrupt");
 
@@ -2553,7 +2559,7 @@ async fn a_cancel_never_precedes_the_prompt_it_cancels() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     session
-        .interrupt(InterruptScope::Turn)
+        .interrupt(InterruptScope::TurnOnly)
         .await
         .expect("interrupt");
     let sent = tokio::time::timeout(Duration::from_secs(5), sending)
