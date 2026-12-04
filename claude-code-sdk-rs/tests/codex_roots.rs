@@ -77,6 +77,9 @@ impl Bench {
         path
     }
 
+    /// A symlink. Unix only (a Windows symlink needs a privilege and its own call), so every
+    /// test that needs one is gated instead of failing to compile there (review, P1).
+    #[cfg(unix)]
     fn alias(&self, name: &str, target: &Path) -> PathBuf {
         let path = self
             .dir
@@ -142,6 +145,7 @@ async fn one_turn(session: &dyn AgentSession) {
 
 /// THE REPRODUCTION. A symlinked working directory is handed to the harness as what it
 /// names — the real tree — and the alias never reaches the wire.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_symlinked_working_directory_reaches_codex_as_the_real_tree() {
     let bench = Bench::new();
@@ -169,6 +173,7 @@ async fn a_symlinked_working_directory_reaches_codex_as_the_real_tree() {
 }
 
 /// The extra directories are effective too, and their order is the one the host gives.
+#[cfg(unix)]
 #[tokio::test]
 async fn writable_roots_carry_the_effective_directories() {
     let bench = Bench::new();
@@ -202,6 +207,7 @@ async fn writable_roots_carry_the_effective_directories() {
 
 /// An extra directory that does not resolve is NOT kept: not today (nothing is there) and
 /// not later (the dangling alias would become a silent grant when its target appears).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_dangling_extra_directory_is_never_a_writable_root() {
     let bench = Bench::new();
@@ -234,6 +240,7 @@ async fn a_dangling_extra_directory_is_never_a_writable_root() {
 
 /// A working directory that cannot be resolved refuses the opening, BY NAME, before any
 /// process exists — a lexical reading must never stand in for a directory that is not there.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unresolvable_working_directory_is_refused_by_name() {
     let bench = Bench::new();
@@ -254,5 +261,69 @@ async fn an_unresolvable_working_directory_is_refused_by_name() {
     assert!(
         bench.recorded().is_empty(),
         "nothing was started: no handshake reached the fake"
+    );
+}
+
+/// An absent working directory is refused BY NAME on every platform (no symlink needed): no
+/// sandbox can describe a directory that is not there, and nothing is started.
+#[tokio::test]
+async fn an_absent_working_directory_is_refused_by_name() {
+    let bench = Bench::new();
+    let missing = bench
+        .dir
+        .path()
+        .canonicalize()
+        .expect("resolvable")
+        .join("not-there");
+    let error = bench
+        .provider()
+        .open(bench.spec(&missing))
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(error, ProviderError::InvalidRequest { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("not-there"), "{error}");
+    assert!(
+        bench.recorded().is_empty(),
+        "nothing was started: no handshake reached the fake"
+    );
+}
+
+/// A relative extra directory means "relative to where this session works", never relative to
+/// the process that launched the harness (review, P2).
+#[tokio::test]
+async fn a_relative_extra_directory_is_resolved_against_the_session() {
+    let bench = Bench::new();
+    let real = bench.real();
+    let shared = real.join("shared");
+    std::fs::create_dir_all(&shared).expect("the extra directory");
+    let mut spec = bench.spec(&real);
+    spec.extra_dirs = vec![PathBuf::from("shared")];
+    let session = bench.provider().open(spec).await.expect("opens");
+    one_turn(&*session).await;
+    session.close().await.unwrap();
+
+    let turn = &bench.requests("turn/start")[0]["params"];
+    let roots: Vec<&str> = turn["sandboxPolicy"]["writableRoots"]
+        .as_array()
+        .expect("workspace-write names its roots")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        roots,
+        vec![
+            real.display().to_string().as_str(),
+            shared
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+                .as_str()
+        ],
+        "the relative directory is the session's, not the launcher's"
     );
 }

@@ -121,6 +121,39 @@ impl std::fmt::Display for RootProblem {
 
 impl std::error::Error for RootProblem {}
 
+/// The operating system's own symlinked prefixes: nobody chose them, so they are never news.
+const SYSTEM_ALIASES: &[&str] = &[
+    "/var",
+    "/tmp",
+    "/etc",
+    "/home",
+    "/private/var",
+    "/private/tmp",
+    "/private/etc",
+];
+
+/// The OUTERMOST component of `path` that is a symlink, ignoring the system's own prefixes.
+///
+/// Lexical ancestors: an aliased PARENT is exactly what must be found — `/root/alias/project`
+/// is one alias, not a plain path, and detecting only the last component missed every case
+/// where the person's whole tree is reached through a link (found by review, 04/12/2026).
+fn alias_component(path: &Path) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    for ancestor in path.ancestors() {
+        if SYSTEM_ALIASES.contains(&ancestor.to_string_lossy().as_ref()) {
+            continue;
+        }
+        let is_link = std::fs::symlink_metadata(ancestor)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            // Walk UP: the outermost link is the one the person named.
+            found = Some(ancestor.to_path_buf());
+        }
+    }
+    found
+}
+
 /// Resolve the roots of a session: see the module documentation.
 ///
 /// The working directory is mandatory (a [`RootProblem`] refuses the opening); extra
@@ -139,31 +172,34 @@ pub fn resolve(cwd: &Path, extra_dirs: &[PathBuf]) -> Result<Roots, RootProblem>
     // `/var` and `/tmp` are themselves symlinks on macOS: a temporary directory can be
     // rewritten without the person having named any alias. That rename is kept out of the
     // notice (it is the same directory, spelled as the filesystem spells it) but the path
-    // itself is always the effective one.
-    let leaf_was_a_link = std::fs::symlink_metadata(cwd)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false);
+    // itself is always the effective one. A link the person DID name — the leaf, or any
+    // ancestor — is announced.
     let mut roots = Roots {
         cwd: effective_cwd.clone(),
         extra_dirs: Vec::new(),
         renamed: Vec::new(),
         dropped: Vec::new(),
     };
-    if effective_cwd != cwd && leaf_was_a_link {
-        roots
-            .renamed
-            .push((cwd.to_path_buf(), effective_cwd.clone()));
+    if effective_cwd != cwd {
+        if let Some(alias) = alias_component(cwd) {
+            let _ = alias;
+            roots
+                .renamed
+                .push((cwd.to_path_buf(), effective_cwd.clone()));
+        }
     }
     for dir in extra_dirs {
-        match std::fs::canonicalize(dir) {
+        // A relative extra directory means "relative to where this session works", never
+        // relative to the process that happened to start the harness (review, 04/12/2026).
+        let declared = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            effective_cwd.join(dir)
+        };
+        match std::fs::canonicalize(&declared) {
             Ok(effective) if effective.is_dir() => {
-                if effective != *dir {
-                    let leaf_was_a_link = std::fs::symlink_metadata(dir)
-                        .map(|meta| meta.file_type().is_symlink())
-                        .unwrap_or(false);
-                    if leaf_was_a_link {
-                        roots.renamed.push((dir.clone(), effective.clone()));
-                    }
+                if effective != declared && alias_component(&declared).is_some() {
+                    roots.renamed.push((dir.clone(), effective.clone()));
                 }
                 roots.extra_dirs.push(effective);
             },
@@ -203,6 +239,9 @@ mod tests {
             path
         }
 
+        /// A symlink. Unix only: a Windows symlink needs a privilege and a different call, so
+        /// every test that needs one is gated rather than silently unrunnable (review, P1).
+        #[cfg(unix)]
         fn link(&self, name: &str, target: &Path) -> PathBuf {
             let path = self.root.join(name);
             std::os::unix::fs::symlink(target, &path).expect("a symlink");
@@ -213,6 +252,7 @@ mod tests {
     /// THE DEFECT (measured 04/12/2026, audit `401bf564`): the host's own root is a
     /// symlink, and the harness was handed the alias. The sandbox then names a path that no
     /// tool ever touches, so a write to the authorized tree is refused.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_working_directory_resolves_to_the_tree_it_names() {
         let bench = Bench::new();
@@ -240,6 +280,7 @@ mod tests {
     /// resolution does not grant anything by itself — the caller still decides whether that
     /// directory is authorized; what it must never do is hand a sandbox a path that resolves
     /// elsewhere.
+    #[cfg(unix)]
     #[test]
     fn an_external_alias_is_resolved_and_reported() {
         let bench = Bench::new();
@@ -267,8 +308,21 @@ mod tests {
         assert!(refused.to_string().contains("not-there"));
     }
 
+    /// A dangling WORKING directory (Unix: a link whose target is not there): nothing to
+    /// represent, and no lexical guess.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_working_directory_refuses_the_opening() {
+        let bench = Bench::new();
+        let target = bench.root.join("not-yet");
+        let alias = bench.link("later", &target);
+        let err = resolve(&alias, &[]).expect_err("a dangling cwd refuses");
+        assert!(matches!(err, RootProblem::CwdUnresolvable { .. }));
+    }
+
     /// A DANGLING alias: today it reads as a lexically innocent path and would become a grant
     /// the day the target appears. It is dropped, and never kept as a root.
+    #[cfg(unix)]
     #[test]
     fn a_dangling_alias_is_dropped_not_kept_for_later() {
         let bench = Bench::new();
@@ -288,6 +342,7 @@ mod tests {
 
     /// A target that MOVED: the alias resolves while the target is there, and stops resolving
     /// after it moved. The same alias never silently keeps the old grant.
+    #[cfg(unix)]
     #[test]
     fn a_moved_target_stops_resolving() {
         let bench = Bench::new();
@@ -344,5 +399,26 @@ mod tests {
                     .collect::<Vec<_>>()
             )
         }
+    }
+
+    /// An ALIASED PARENT — the person's whole tree reached through a link: the notice names it,
+    /// so the effective spelling it grants is said (review, P2: only the leaf used to be seen).
+    #[cfg(unix)]
+    #[test]
+    fn an_aliased_parent_is_announced() {
+        let bench = Bench::new();
+        let real_parent = bench.child("real-parent");
+        let project = real_parent.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let alias_parent = bench.link("alias-parent", &real_parent);
+        let through_alias = alias_parent.join("project");
+
+        let roots = resolve(&through_alias, &[]).expect("resolves");
+        assert_eq!(roots.cwd, project.canonicalize().unwrap());
+        assert_eq!(
+            roots.renamed,
+            vec![(through_alias, roots.cwd.clone())],
+            "the aliased parent is said, not silently accepted"
+        );
     }
 }

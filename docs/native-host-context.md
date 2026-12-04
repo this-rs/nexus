@@ -81,7 +81,8 @@ The rule, applied once at the opening and before the first tool:
 | Declared | Effective | Decision |
 |---|---|---|
 | a real directory | itself | kept |
-| an alias of an existing directory (internal or external) | the directory it names | kept, **in its effective spelling**, and the person is told (`roots_resolved`, `notices`) |
+| an alias of an existing directory (internal or external) — the leaf, or any PARENT (`po/backend` where `po` is a link) | the directory it names | kept, **in its effective spelling**, and the person is told (`roots_resolved`, `notices`); the system's own prefixes (`/var`, `/tmp`, `/etc`) are not news |
+| a relative extra directory | joined to the session's working directory | never to the process that launched the harness |
 | absent, dangling alias, moved target, not a directory | — | **working directory**: refuses the opening, by name (`invalid_request`, or `root_unrepresentable` for a caller's extra directory); **extra directory offered by a workspace**: left out and said, never granted |
 | any of the above whose target is a denied place | a place no file tool may reach | refused — naming an alias must never grant its target |
 
@@ -107,9 +108,12 @@ connection, no paid turn): the symlinked working directory reaches `thread/start
 tree and the alias never reaches the wire; `writableRoots` carries the effective working
 directory and the effective extra directories; a dangling extra directory is never a writable
 root; an unresolvable working directory refuses the opening by name before any handshake.
-Backend side: `cargo test --lib chat::envelope::tests` and the `resolve_add_dirs` tests
-(explicit alias resolved and said, dangling explicit root refused, workspace member on another
-machine left out and said, cwd never duplicated).
+Backend side: `cargo test --lib chat::envelope::tests` and the `resolve_add_dirs` /
+`verified_resume_add_dirs` tests (explicit alias resolved and said, dangling explicit root
+refused, relative root joined to the session, workspace member on another machine left out and
+said, cwd never duplicated, and a stored root verified again before a resume spawns anything:
+gone or now denied → left out and logged; a stored path that runs through a link → refused by
+name, since a record written by this seam holds effective paths).
 
 **Not verified here.** That a real `codex app-server` sandbox then accepts the writes: the fake
 replays the protocol, it does not enforce a seatbelt profile. That end-to-end proof needs a real
