@@ -104,7 +104,7 @@ Types d'accompagnement :
 | `ModelInfo` | `{ id, display_name: Option<String>, context_window: Option<ContextWindow>, supports_tools: Option<bool>, supports_images: Option<bool>, supports_thinking: Option<bool>, is_default: bool, pricing: Option<ModelPrice> }` |
 | `ModelPrice` | `{ input_per_mtok, output_per_mtok, cache_read_per_mtok: Option, cache_write_per_mtok: Option }` en USD par million de tokens |
 | `TurnInput` | `{ blocks: Vec<InputBlock> }` ; `TurnInput::text(s)` |
-| `InputBlock` | `text { text } \| image { media_type, data_base64 }` — refusées par `Unsupported { capability: "images" }` quand le modèle n'a pas la vision (`Capabilities.images == false` ; pour le natif, le modèle ACTIF, voir la règle `images` du §5) |
+| `InputBlock` | `text { text } \| image { media_type, data_base64 }` — refusées par `Unsupported { capability: "images" }` quand l'image n'est pas activée (`Capabilities.images == false` ; `images_source` distingue refus déclaré et absence de preuve ; pour le natif et Codex, vérifier le modèle ACTIF, §5) |
 | `PermissionDecision` | `allow { scope: once \| session \| always, updated_input: Option<Value> } \| deny { message: Option<String>, interrupt: bool }` — si `updated_input` est `None`, **l'adaptateur rejoue l'entrée d'origine** (le backend n'a plus à la conserver) |
 | `QuestionAnswer` | `{ answers: Vec<{ question: String, selected: Vec<String>, free_text: Option<String> }> } \| cancelled` |
 | `InterruptScope` | `turn_and_tools \| turn_only` |
@@ -341,6 +341,7 @@ puis affectation des champs.
 | `set_model_live` | `bool` | `set_model` → `Unsupported { capability: "set_model_live" }` ; une directive `before_turn` → `provider_notice { model_directive_ignored }` ; modèle verrouillé dans l'UI. Présent : le modèle ACTIF (après `set_model` ou directive) gouverne la fenêtre de compaction et la base de coût du tour ; `capabilities()` reste l'instantané d'ouverture (A4) |
 | `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex : hooks `command`, `before_turn` jamais appelé ; ACP : hooks `none`). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
 | `native_question` | `bool` | Aucun `question` natif ; le backend synthétise `ask_user_question` et répond par un tour utilisateur (A45) ; `answer_question` → `Unsupported` |
+| `images_source` | `unknown \| adapter \| catalog \| reported \| configured \| probed` | v11 : provenance du booléen `images`, défaut `unknown` pour les anciens instantanés ; inconnu ne constitue pas un refus du modèle ; déclaration catalogue/handshake ne constitue pas une mesure visuelle |
 | `tool_cancel` | `bool` | `cancel_tools` → `Unsupported { capability: "tool_cancel" }` ; seul `interrupt` reste |
 | `background_tasks` | `bool` | Aucun `background_tasks` / `task_update` ; `cancel_tools(task)` → `Unsupported` |
 | `resume` | `bool` | `resume()` → `Unsupported { capability: "resume" }` ; `resume_token()` rend `None` |
@@ -361,12 +362,19 @@ Valeurs de référence (v1, à confirmer par la conformité de chaque adaptateur
 | compaction_manual | non (le CLI compacte seul) | oui | non | non |
 | compaction_model | non (le CLI résume avec le modèle de la session : directive → `compaction_model_ignored`) | oui (même endpoint, ce résumé seulement) | non (hook jamais appelé : hooks `command`) | non (hooks `none`) |
 | thinking | oui | selon modèle | oui | oui |
-| images | oui (A12 révisée : blocs de contenu dans l'ordre de l'utilisateur, local et SSH) | selon modèle (v5 : catalogue, sonde d'un pixel en option, déclaration d'instance) | non | non |
+| images | oui (A12 révisée : blocs de contenu dans l'ordre de l'utilisateur, local et SSH ; source adapter) | selon modèle (v5 : catalogue, sonde d'un pixel en option, déclaration d'instance) | selon model/list.inputModalities (v11 ; source catalog) | selon promptCapabilities.image de cette connexion (v11 ; source reported) |
 
-Règle `images` par moteur (A12, révisée en v5, puis pour Claude Code) : `images` est `false` pour Codex et ACP, quoi que le
-moteur annonce (`promptCapabilities.image` d'ACP, entrée image de Codex). Un bloc `image` dans `send_turn` rend
-`Unsupported { capability: "images" }` ; une capacité réelle d'un moteur ne bascule `images` à `true` qu'avec une
-décision de contrat et un scénario `message_images` joué (et non replié). **Décision v5 (natif)** : `images` est la
+Règle `images` par moteur (A12, révisée en v5, puis pour Claude Code et en v11 pour Codex/ACP) :
+le refus systématique historique de Codex/ACP est remplacé par le transport négocié. Codex garde les
+`inputModalities` de toutes les pages de `model/list` (faits cachés inclus, visibilité du sélecteur séparée,
+budget global borné) et n'active une image que pour le modèle actif explicitement déclaré
+compatible ; contrôle et paramètres du tour viennent du même état verrouillé pour ne pas envoyer
+une image sur un autre modèle après une bascule concurrente. Un catalogue absent, illisible ou
+expirant laisse `false` + `images_source: unknown`.
+ACP fige le `promptCapabilities.image` de SON handshake (`reported`), jamais celui d'une ouverture concurrente.
+`tests/image_wire_parity.rs` prouve les blocs réellement reçus par les faux serveurs, et
+`tests/codex_real_schema.rs` les compare aux schémas de vrais app-server : ce n'est PAS une mesure de vision
+sur modèle réel, qui reste un critère séparé. **Décision v5 (natif)** : `images` est la
 vision du MODÈLE, jamais un « non » du harnais. `true` seulement si elle est établie, dans cet ordre : le catalogue
 `/models` la dit (`ModelInfo.supports_images` : `architecture.modality` « text+image->text » et
 `architecture.input_modalities` d'OpenRouter, listes `input_modalities` / `modalities`, liste `capabilities`
@@ -704,7 +712,9 @@ transcriptions écrites depuis les pages publiques d'`agentclientprotocol.com`
   est synchrone et lit ce qui a été appris, `false` tant que rien ne l'a été (écart à la table, qui disait « selon
   `loadSession` »). Sans `loadSession` : `resume()` → `Unsupported { resume }`. L'historique que l'agent rejoue à
   `session/load` est écarté (`provider_notice { history_replayed }`).
-- **`images` = `false`** (A12) quoi que dise `promptCapabilities.image`. **`thinking`** = `AcpConfig::thinking` ou un
+- **`images`** suit `promptCapabilities.image` du handshake de cette session (v11, source `reported`) ;
+  les blocs sortants sont `image{mimeType,data}` (base64 sans préfixe data URI).
+  La validation MIME/base64/5 MiB se fait avant tout envoi. **`thinking`** = `AcpConfig::thinking` ou un
   `agent_thought_chunk` déjà vu par ce provider (ACP n'a aucun indicateur de capacité pour cela) ; un chunk de
   réflexion non déclaré est écarté avec `provider_notice { thinking_not_declared }`.
 - **`permission_scopes` = `once`, `always`** ; chaque `permission_ask` n'offre que les portées pour lesquelles l'agent
@@ -1425,7 +1435,15 @@ jeton, `add_dirs` ← `extra_dirs`, `env` ← `EnvSpec.set`, `cli_path` ← exte
   Claude Code / Codex / ACP non), la méthode à défaut `ModelEndpoint::applies_reasoning_effort() -> bool`
   (`false`), le champ `CompletionRequest::reasoning_effort` et le quirk `EndpointQuirks::no_reasoning_effort`
   (préréglage `deepseek`), scénario `directive_modele` étendu à ce champ (21 champs), notice
-  `reasoning_effort_ignored` ; l'instantané v10 ne diffère de v9 que par la version et ce champ. Le fichier
+  `reasoning_effort_ignored` ; l'instantané v10 ne diffère de v9 que par la version et ce champ.
+  **v11** = v10 + `Capabilities::images_source` (défaut compatible `unknown`) et
+  `ModelInfo::input_modalities` optionnel : Codex conserve `model/list.inputModalities`,
+  ACP honore `promptCapabilities.image` de la connexion. Les images du contrat (base64)
+  deviennent `image.url` data URI dans Codex, `image{mimeType,data}` dans ACP, dans l'ordre
+  des blocs ; même validation conservatrice MIME/base64/5 MiB que l'entrée CLI SDK.
+  Les tests fake et schémas prouvent le transport, PAS la vision d'un vrai modèle.
+  Un changement de modèle Codex vérifie de nouveau la déclaration avant toute image.
+  Le fichier
   `tests/snapshots/agent_contract_v2.json` est conservé : le backend et le frontend, tant qu'ils sont en
   v2, le copient comme fixture.
   L'instantané v2 porte aussi `provider_instance_config` (natif avec préréglage, prix et extension ; ACP ; Claude Code) : une entrée d'instantané ajoutée pour une

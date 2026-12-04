@@ -335,6 +335,7 @@ fn current_snapshot() -> Value {
             context_window: Some(ContextWindow { value: 32_768, source: ContextWindowSource::Configured }),
             supports_tools: Some(true),
             supports_images: Some(false),
+            input_modalities: Some(vec!["text".into()]),
             supports_thinking: None,
             is_default: true,
             pricing: Some(ModelPrice { input_per_mtok: 0.28, output_per_mtok: 0.42, cache_read_per_mtok: Some(0.028), cache_write_per_mtok: None }),

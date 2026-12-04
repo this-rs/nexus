@@ -107,6 +107,28 @@ pub struct ContextWindow {
     pub source: ContextWindowSource,
 }
 
+/// Why an adapter accepts or refuses images. A declaration is not a vision test.
+/// `Unknown` plus `images: false` is conservative, not a negative model verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ImageSupportSource {
+    /// The adapter's transport, not a model measurement.
+    Adapter,
+    /// A model catalogue declaration.
+    Catalog,
+    /// A protocol handshake declaration for this session.
+    Reported,
+    /// An explicit instance configuration.
+    Configured,
+    /// A vision-specific probe, not just a successful tool/text turn.
+    Probed,
+    /// No evidence (also the default when reading older snapshots).
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// What a provider can do for a given model.
 ///
 /// Build with [`Capabilities::none`] and set the fields; the struct is
@@ -142,6 +164,9 @@ pub struct Capabilities {
     pub thinking: bool,
     /// The provider accepts image input.
     pub images: bool,
+    /// Evidence behind `images` (v11). Never infer a model limitation from `unknown`.
+    #[serde(default)]
+    pub images_source: ImageSupportSource,
     /// The model can call tools.
     pub tools: bool,
     /// Context window, when known. `None` is never read as a default size.
@@ -183,6 +208,7 @@ impl Capabilities {
             compaction_model: false,
             thinking: false,
             images: false,
+            images_source: ImageSupportSource::Unknown,
             tools: false,
             context_window: None,
             set_model_live: false,
@@ -195,9 +221,9 @@ impl Capabilities {
         }
     }
 
-    /// Names of the 21 fields, in declaration order. The conformance suite walks
+    /// Names of the 22 fields, in declaration order. The conformance suite walks
     /// this list so that a capability added without a scenario fails a test.
-    pub const FIELDS: [&'static str; 21] = [
+    pub const FIELDS: [&'static str; 22] = [
         "interactive_permissions",
         "permission_scopes",
         "sandbox",
@@ -210,6 +236,7 @@ impl Capabilities {
         "compaction_model",
         "thinking",
         "images",
+        "images_source",
         "tools",
         "context_window",
         "set_model_live",
@@ -280,5 +307,17 @@ mod tests {
             serde_json::from_value::<Capabilities>(json).unwrap(),
             declared
         );
+    }
+
+    #[test]
+    fn image_provenance_reads_old_and_future_snapshots_conservatively() {
+        let mut old = serde_json::to_value(Capabilities::none()).unwrap();
+        old.as_object_mut().unwrap().remove("images_source");
+        let back: Capabilities = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(back.images_source, ImageSupportSource::Unknown);
+        assert!(!back.images);
+        old["images_source"] = serde_json::json!("future_source");
+        let back: Capabilities = serde_json::from_value(old).unwrap();
+        assert_eq!(back.images_source, ImageSupportSource::Unknown);
     }
 }

@@ -360,6 +360,10 @@ async fn the_acp_adapter_passes_the_conformance_suite() {
     assert!(caps.resume && caps.interactive_permissions && caps.per_session_mcp && caps.tools);
     assert!(caps.thinking, "declared by the configuration of the target");
     assert!(!caps.tool_cancel && !caps.images && !caps.native_question && !caps.background_tasks);
+    assert_eq!(
+        caps.images_source,
+        nexus_claude::agent::ImageSupportSource::Reported
+    );
     assert!(!caps.set_model_live && !caps.compaction_signal);
     assert_eq!(caps.hooks, HookSupport::None);
     assert_eq!(caps.subagents, SubagentSupport::None);
@@ -1994,6 +1998,7 @@ const FAKE_ACP_BARE: &[&str] = &[
     "resume",
     "cost",
     "context_window",
+    "images_source",
 ];
 
 /// The [`Capabilities`] fields the suite proves *through their written §5

@@ -254,6 +254,29 @@ fn thread_resume_turn_start_and_interrupt_satisfy_the_real_schema() {
     );
 }
 
+/// Captured real schemas, not a vision-model run. Both stable image encodings
+/// must validate independently of the scripted transport assertions.
+#[test]
+fn image_inputs_satisfy_the_real_app_server_schemas() {
+    for input in [
+        UserInput::Image {
+            url: "data:image/png;base64,AAAA".into(),
+        },
+        UserInput::LocalImage {
+            path: "/tmp/image.png".into(),
+        },
+    ] {
+        let turn = TurnStartParams {
+            thread_id: "thr_1".into(),
+            input: vec![input],
+            model: None,
+            approval_policy: None,
+            sandbox_policy: None,
+        };
+        must_satisfy("TurnStartParams.json", &serde_json::to_value(turn).unwrap());
+    }
+}
+
 #[test]
 fn the_initialize_the_adapter_sends_satisfies_the_real_schema() {
     must_satisfy(

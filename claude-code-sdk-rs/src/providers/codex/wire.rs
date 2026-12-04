@@ -317,7 +317,7 @@ pub struct ThreadResult {
     pub model: Option<String>,
 }
 
-/// One input of `turn/start`. Text only: `images` is declared absent (A12).
+/// One input of `turn/start` on the stable app-server surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum UserInput {
@@ -326,6 +326,19 @@ pub enum UserInput {
     Text {
         /// The text.
         text: String,
+    },
+    /// Remote image or a data URI. `TurnInput` base64 images use a data URI,
+    /// avoiding temporary files and a second filesystem permission envelope.
+    #[serde(rename = "image")]
+    Image {
+        /// URL or `data:image/*;base64,...`.
+        url: String,
+    },
+    /// A local image already owned by the caller (not produced from base64 input).
+    #[serde(rename = "localImage")]
+    LocalImage {
+        /// Absolute image path in the app-server's filesystem.
+        path: String,
     },
 }
 
@@ -948,6 +961,8 @@ pub fn permissions_response(granted: Value, session: bool) -> Value {
 pub const MESSAGE_KINDS: &[&str] = &[
     "initialize.params",
     "initialize.result",
+    "model/list.params",
+    "model/list.result",
     "thread/start.params",
     "thread/resume.params",
     "thread/start.result",
@@ -994,6 +1009,9 @@ pub fn validate_kind(kind: &str, value: &Value) -> Result<(), String> {
     match kind {
         "initialize.params" => accepts::<InitializeParams>(value),
         "initialize.result" => accepts::<InitializeResult>(value),
+        "model/list.params" | "model/list.result" => {
+            accepts::<std::collections::BTreeMap<String, Value>>(value)
+        },
         "thread/start.params" => accepts::<ThreadStartParams>(value),
         "thread/resume.params" => accepts::<ThreadResumeParams>(value),
         "thread/start.result" | "thread/resume.result" => accepts::<ThreadResult>(value),

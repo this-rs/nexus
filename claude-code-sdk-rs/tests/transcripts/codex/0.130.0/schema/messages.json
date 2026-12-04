@@ -24,6 +24,20 @@
       "optional": ["codexHome", "platformFamily", "platformOs"],
       "example": { "userAgent": "codex/0.130.0", "codexHome": "/home/u/.codex", "platformFamily": "unix", "platformOs": "macos" }
     },
+    "model/list.params": {
+      "direction": "client_to_server",
+      "required": [],
+      "conditional": [],
+      "optional": ["includeHidden", "cursor"],
+      "example": {"includeHidden": true, "cursor": "next-page"}
+    },
+    "model/list.result": {
+      "direction": "server_to_client",
+      "required": [],
+      "conditional": [],
+      "optional": ["data", "nextCursor"],
+      "example": {"data": [], "nextCursor": "next-page"}
+    },
     "thread/start.params": {
       "direction": "client_to_server",
       "required": ["cwd", "approvalPolicy", "sandbox"],

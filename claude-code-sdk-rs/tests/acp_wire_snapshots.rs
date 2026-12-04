@@ -130,10 +130,13 @@ fn outbound() -> BTreeMap<&'static str, Value> {
 
     let prompt = PromptParams {
         session_id: "sess_fake1".to_owned(),
-        prompt: vec![TextBlock {
-            r#type: "text".to_owned(),
-            text: "go".to_owned(),
-        }],
+        prompt: vec![
+            TextBlock {
+                r#type: "text".to_owned(),
+                text: "go".to_owned(),
+            }
+            .into(),
+        ],
     };
     out.insert(
         "session/prompt.params",

@@ -82,7 +82,7 @@
 //! | `subagents` | `separate_thread`: the README documents `collabToolCall` and events keyed by `threadId`; the adapter gives `parent` = the child thread id. Delivery of the child's events is NOT VERIFIED |
 //! | `compaction_signal` | yes (`contextCompaction` item), trigger `auto` |
 //! | `thinking` | yes (`reasoning` items and deltas); a model that emits none just emits no `thinking` |
-//! | `images` | no (A12) |
+//! | `images` | model/list `inputModalities` declaration, with `images_source=catalog`; absent/failed catalogue stays unknown, never a negative model verdict |
 //! | `tools` | yes (Codex's own tools and the session's MCP servers) |
 //! | `context_window` | the configured one (`configured`); never a default. The server's `modelContextWindow` is not read into the frozen snapshot |
 //! | `set_model_live`, `resume` | yes: the model is a sticky `turn/start` override; the token is `{"thread_id"}` |
@@ -115,9 +115,9 @@
 //!
 //! Listed in `docs/agent-contract.md` §5 (Codex paragraph).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -125,9 +125,10 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, McpServerSpec,
-    McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth, ProviderKind,
-    ResumeToken, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode, redact,
+    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, ImageSupportSource,
+    McpServerSpec, McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth,
+    ProviderKind, ResumeToken, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode,
+    redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -312,10 +313,19 @@ fn quote_for_shell(path: &Path) -> String {
     }
 }
 
+/// Capability facts are an inventory; picker visibility is a separate concern.
+#[derive(Default)]
+struct ModelCatalog {
+    models: Vec<ModelInfo>,
+    visible_ids: BTreeSet<String>,
+}
+
 /// The Codex provider: one instance of `codex app-server`, one process per session.
 pub struct CodexProvider {
     config: Arc<CodexConfig>,
     resolver: Arc<dyn CredentialResolver>,
+    /// Latest model catalogue declarations; empty/failed refresh clears stale evidence.
+    models: Mutex<Vec<ModelInfo>>,
 }
 
 impl std::fmt::Debug for CodexProvider {
@@ -337,6 +347,7 @@ impl CodexProvider {
         Self {
             config: Arc::new(config),
             resolver,
+            models: Mutex::new(Vec::new()),
         }
     }
 
@@ -545,11 +556,11 @@ impl CodexProvider {
             .map_err(|_| ProviderError::protocol("malformed `initialize` result"))
     }
 
-    /// Asks a short-lived `codex app-server` for its models (`model/list`). One page:
-    /// the list is a picker, not an inventory. No thread, no model call. The whole
+    /// Asks a short-lived `codex app-server` for every page, including hidden facts.
+    /// Picker visibility is applied only by `catalog()`. No thread, no model call. The whole
     /// listing runs under [`LISTING_BUDGET`]; past it, it fails and `catalog()` keeps
     /// the configured names.
-    async fn live_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn live_models(&self) -> Result<ModelCatalog, ProviderError> {
         tokio::time::timeout(LISTING_BUDGET, self.list_models())
             .await
             .map_err(|_| ProviderError::Timeout {
@@ -557,7 +568,7 @@ impl CodexProvider {
             })?
     }
 
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn list_models(&self) -> Result<ModelCatalog, ProviderError> {
         // Before any process: a codex too old for `app-server` would start its TUI.
         self.checked_version().await?;
         self.ensure_home()?;
@@ -581,14 +592,12 @@ impl CodexProvider {
             serde_json::from_value::<InitializeResult>(init)
                 .map_err(|_| ProviderError::protocol("malformed `initialize` result"))?;
             process.notify("initialized", json!({})).await?;
-            process
-                .request("model/list", json!({}), PROBE_TIMEOUT)
-                .await
+            read_model_catalog(&process).await
         }
         .await;
         process.shutdown().await;
         guard.disarm();
-        Ok(parse_model_list(&listed?))
+        listed
     }
 
     async fn build(
@@ -692,10 +701,33 @@ impl CodexProvider {
                         .collect(),
                     cwd: Some(spec.cwd.display().to_string()),
                 });
-                let capabilities = self.capabilities(model.as_deref());
+                // Learn declarations on THIS connection before freezing the snapshot.
+                // No model turn is sent; old/unresponsive servers leave images unknown.
+                // The bounded request cannot keep an otherwise usable session opening forever.
+                let models = read_model_catalog(&process)
+                    .await
+                    .unwrap_or_default()
+                    .models;
+                *self.models.lock().unwrap_or_else(PoisonError::into_inner) = models.clone();
+                let mut capabilities = self.capabilities(effective_model.as_deref());
+                capabilities.images = false;
+                capabilities.images_source = ImageSupportSource::Unknown;
+                if let Some(images) = models
+                    .iter()
+                    .find(|info| Some(&info.id) == effective_model.as_ref())
+                    .and_then(|info| info.supports_images)
+                {
+                    capabilities.images = images;
+                    capabilities.images_source = ImageSupportSource::Catalog;
+                }
+                let image_models = models
+                    .into_iter()
+                    .filter_map(|info| info.supports_images.map(|images| (info.id, images)))
+                    .collect();
                 let core = session::Core::start(
                     session::CoreParts {
                         capabilities,
+                        image_models,
                         process,
                         settings: Arc::clone(&self.config),
                         thread_id: thread.thread.id,
@@ -898,15 +930,30 @@ impl AgentProvider for CodexProvider {
         // `model_not_found`). A listing that fails or is empty (no binary, no login)
         // leaves the configured names alone: the catalogue never errors because of it.
         let live = self.live_models().await.unwrap_or_default();
+        let live_ids: Vec<String> = live
+            .models
+            .iter()
+            .filter(|info| live.visible_ids.contains(&info.id))
+            .map(|info| info.id.clone())
+            .collect();
         let ids = merge_catalog(
             self.config.default_model.as_deref(),
             &self.config.models,
-            &live,
+            &live_ids,
         );
+        *self.models.lock().unwrap_or_else(PoisonError::into_inner) = live.models.clone();
         Ok(ids
             .into_iter()
+            .filter(|id| {
+                !live.models.iter().any(|info| &info.id == id) || live.visible_ids.contains(id)
+            })
             .map(|id| {
-                let mut info = ModelInfo::new(id.clone());
+                let mut info = live
+                    .models
+                    .iter()
+                    .find(|info| info.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| ModelInfo::new(id.clone()));
                 info.is_default = self.config.default_model.as_ref() == Some(&id);
                 info.pricing = self.config.prices.get(&id).copied();
                 info.context_window = self.config.context_window.map(|value| ContextWindow {
@@ -914,7 +961,6 @@ impl AgentProvider for CodexProvider {
                     source: ContextWindowSource::Configured,
                 });
                 info.supports_tools = Some(true);
-                info.supports_images = Some(false);
                 info.supports_thinking = Some(true);
                 info
             })
@@ -937,6 +983,17 @@ impl AgentProvider for CodexProvider {
         capabilities.compaction_signal = true;
         capabilities.thinking = true;
         capabilities.tools = true;
+        if let Some(images) = model.and_then(|model| {
+            self.models
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|info| info.id == model)
+                .and_then(|info| info.supports_images)
+        }) {
+            capabilities.images = images;
+            capabilities.images_source = ImageSupportSource::Catalog;
+        }
         capabilities.set_model_live = true;
         // Hooks are `command`: `before_turn` is never asked, so no per-turn effort
         // directive ever reaches a Codex session; the app-server's reasoning effort is a
@@ -1457,26 +1514,99 @@ mod tests {
 
 /// The model ids of a `model/list` result: `data` (or `models`), each entry's `model`
 /// or `id`. Hidden entries are left out. Anything else yields nothing.
+#[cfg(test)]
 fn parse_model_list(result: &Value) -> Vec<String> {
-    let entries = result
+    let catalog = parse_model_metadata(result);
+    catalog
+        .models
+        .into_iter()
+        .filter(|info| catalog.visible_ids.contains(&info.id))
+        .map(|info| info.id)
+        .collect()
+}
+
+/// Read every page under ONE global budget. Hidden entries are facts about named
+/// models, never a reason to disable their images or expose them in the picker.
+async fn read_model_catalog(process: &Process) -> Result<ModelCatalog, ProviderError> {
+    tokio::time::timeout(LISTING_BUDGET, async {
+        let mut catalog = ModelCatalog::default();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut params = json!({"includeHidden": true});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let result = process
+                .request("model/list", params, LISTING_BUDGET)
+                .await?;
+            let page = parse_model_metadata(&result);
+            catalog.models.extend(page.models);
+            catalog.visible_ids.extend(page.visible_ids);
+            let next = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let Some(next) = next else {
+                break;
+            };
+            if !seen.insert(next.to_owned()) || seen.len() >= 64 {
+                return Err(ProviderError::protocol(
+                    "model/list pagination did not terminate",
+                ));
+            }
+            cursor = Some(next.to_owned());
+        }
+        Ok(catalog)
+    })
+    .await
+    .map_err(|_| ProviderError::Timeout {
+        after_ms: u64::try_from(LISTING_BUDGET.as_millis()).unwrap_or(u64::MAX),
+    })?
+}
+
+/// Missing modalities are unknown, not a negative declaration or a vision test.
+fn parse_model_metadata(result: &Value) -> ModelCatalog {
+    let mut catalog = ModelCatalog::default();
+    for entry in result
         .get("data")
         .or_else(|| result.get("models"))
-        .and_then(Value::as_array);
-    entries
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|e| e.get("hidden").and_then(Value::as_bool) != Some(true))
-        .filter_map(|e| {
-            e.get("model")
-                .or_else(|| e.get("id"))
-                .and_then(Value::as_str)
-                // An empty or blank id is not a model: letting one through would make
-                // `merge_catalog` take a live list that names nothing, and the whole
-                // catalogue would collapse to that blank entry.
-                .filter(|id| !id.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .collect()
+    {
+        let Some(id) = entry
+            .get("model")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
+            continue;
+        };
+        let mut info = ModelInfo::new(id);
+        info.display_name = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        info.input_modalities = entry
+            .get("inputModalities")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            });
+        info.supports_images = info
+            .input_modalities
+            .as_ref()
+            .map(|items| items.iter().any(|item| item == "image"));
+        if entry.get("hidden").and_then(Value::as_bool) != Some(true) {
+            catalog.visible_ids.insert(info.id.clone());
+        }
+        catalog.models.push(info);
+    }
+    catalog
 }
 
 #[cfg(test)]

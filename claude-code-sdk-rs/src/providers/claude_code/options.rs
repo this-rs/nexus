@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::policy_map::translate_policy;
 use crate::agent::{
-    Capabilities, ContextWindow, CostBasis, HookSupport, McpServerSpec, ModelInfo, PermissionScope,
-    ProviderError, ProviderKind, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode,
+    Capabilities, ContextWindow, CostBasis, HookSupport, ImageSupportSource, McpServerSpec,
+    ModelInfo, PermissionScope, ProviderError, ProviderKind, SandboxLevel, SessionSpec,
+    SubagentSupport, SystemPromptMode,
 };
 use crate::transport::EnvPolicy;
 use crate::transport::remote::RemoteHost;
@@ -118,6 +119,7 @@ impl ClaudeCodeConfig {
         capabilities.compaction_signal = true;
         capabilities.thinking = true;
         capabilities.images = true;
+        capabilities.images_source = ImageSupportSource::Adapter;
         capabilities.tools = true;
         capabilities.context_window = model
             .and_then(|model| self.models.iter().find(|info| info.id == model))
@@ -356,6 +358,7 @@ mod tests {
                 "compaction_model": false,
                 "thinking": true,
                 "images": true,
+                "images_source": "adapter",
                 "tools": true,
                 "set_model_live": true,
                 // v10: the CLI's effort is a launch setting — no control request moves it, so a

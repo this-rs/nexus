@@ -44,11 +44,11 @@ use super::AcpConfig;
 use super::map::{Ask, MapConfig, MapState, answer_for, auto_answer, mode_id_for, session_answer};
 use super::transport::{Inbound, Process};
 use super::wire::{
-    CancelParams, ModeInfo, ModeState, PermissionOption, PermissionRequest, PromptParams,
-    SessionNotification, SetModeParams, TextBlock,
+    CancelParams, ModeInfo, ModeState, PermissionOption, PermissionRequest, PromptBlock,
+    PromptParams, SessionNotification, SetModeParams,
 };
 use crate::agent::{
-    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream,
+    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, InputBlock,
     InterruptOutcome, InterruptScope, PermissionDecision, PermissionScope, PolicyDecision,
     PolicyMode, ProcessDiagnostic, ProviderError, ProviderKind, QuestionAnswer, ResumeToken,
     SessionLimits, StopReason, ToolPolicy, TurnInput,
@@ -555,10 +555,13 @@ impl AgentSession for AcpSession {
     async fn send_turn(&self, input: TurnInput) -> Result<EventStream, ProviderError> {
         self.core.usable()?;
         if input.has_images() {
-            return Err(ProviderError::unsupported("images"));
+            if !self.capabilities.images {
+                return Err(ProviderError::unsupported("images"));
+            }
+            // Same checked MIME/base64/size envelope as the SDK's CLI image input.
+            crate::providers::claude_code::input::content_blocks(&input)?;
         }
-        let text = input.joined_text();
-        if text.trim().is_empty() {
+        if input.joined_text().trim().is_empty() && !input.has_images() {
             return Err(ProviderError::invalid("a turn needs some text"));
         }
         // The session's `SystemPromptSpec`, if any, is delivered as a leading
@@ -570,17 +573,22 @@ impl AgentSession for AcpSession {
             let mut state = self.core.lock();
             state.pending_system_prompt.take()
         };
-        let mut blocks = Vec::with_capacity(1 + usize::from(system_prompt.is_some()));
+        let mut blocks =
+            Vec::with_capacity(input.blocks.len() + usize::from(system_prompt.is_some()));
         if let Some(text) = system_prompt {
-            blocks.push(TextBlock {
-                r#type: "text".to_owned(),
-                text,
-            });
+            blocks.push(PromptBlock::Text { text });
         }
-        blocks.push(TextBlock {
-            r#type: "text".to_owned(),
-            text,
-        });
+        blocks.extend(input.blocks.into_iter().filter_map(|block| match block {
+            InputBlock::Text { text } if text.is_empty() => None,
+            InputBlock::Text { text } => Some(PromptBlock::Text { text }),
+            InputBlock::Image {
+                media_type,
+                data_base64,
+            } => Some(PromptBlock::Image {
+                mime_type: media_type,
+                data: data_base64,
+            }),
+        }));
         let params = serde_json::to_value(PromptParams {
             session_id: self.core.session_id.clone(),
             prompt: blocks,

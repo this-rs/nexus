@@ -38,7 +38,7 @@
 //! | Field | Value |
 //! |---|---|
 //! | `resume` | `agentCapabilities.loadSession` as learned by `health()` / the last `open`; `false` until learned |
-//! | `images` | no (A12), whatever `promptCapabilities.image` says |
+//! | `images` | the connection's `promptCapabilities.image`, source `reported`; image content is sent as MIME type plus base64 (not a vision measurement) |
 //! | `thinking` | `AcpConfig::thinking` (ACP has no flag for it), or a thought chunk already seen by this provider |
 //! | `tools` | yes (the agent's own) |
 //! | `per_session_mcp` | `AcpConfig::per_session_mcp` (default yes) unless the agent refused them once: `mcpServers` of `session/new` / `session/load`; an HTTP / SSE server needs `mcpCapabilities.http` / `.sse` (else `Unsupported { mcp_http / mcp_sse }`). A refusal (`openclaw acp`) is retried once without the servers, announced by `provider_notice { mcp_servers_refused }`, and learned. A session's own `per_session_mcp` is what ITS handshake did (servers kept or dropped), never flipped by a concurrent refusal |
@@ -96,8 +96,9 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope, ProviderError,
-    ProviderHealth, ProviderKind, ResumeToken, SessionSpec, SystemPromptMode, redact,
+    CostBasis, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope,
+    ProviderError, ProviderHealth, ProviderKind, ResumeToken, SessionSpec, SystemPromptMode,
+    redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -262,6 +263,7 @@ impl AcpConfig {
 /// What `initialize` taught about the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Learned {
+    images: bool,
     load_session: bool,
     mcp_http: bool,
     mcp_sse: bool,
@@ -335,6 +337,7 @@ impl AcpProvider {
 
     fn learn(&self, init: &InitializeResult) {
         *self.learned.lock().unwrap_or_else(PoisonError::into_inner) = Some(Learned {
+            images: init.agent_capabilities.prompt_capabilities.image,
             load_session: init.agent_capabilities.load_session,
             mcp_http: init.agent_capabilities.mcp_capabilities.http,
             mcp_sse: init.agent_capabilities.mcp_capabilities.sse,
@@ -570,6 +573,9 @@ impl AcpProvider {
                     cwd: Some(spec.cwd.display().to_string()),
                 });
                 let mut capabilities = self.capabilities(model.as_deref());
+                // Freeze THIS connection's negotiation, not a concurrent open's reply.
+                capabilities.images = init.agent_capabilities.prompt_capabilities.image;
+                capabilities.images_source = ImageSupportSource::Reported;
                 // Per session, not per instance: a concurrent opening refused by the agent
                 // teaches the provider (`mcp_refused`) while this one already has its
                 // servers. What THIS handshake did decides: servers given and kept → yes,
@@ -906,7 +912,14 @@ impl AgentProvider for AcpProvider {
                     source: ContextWindowSource::Configured,
                 });
                 info.supports_tools = Some(true);
-                info.supports_images = Some(false);
+                info.supports_images = self.learned().map(|learned| learned.images);
+                info.input_modalities = info.supports_images.map(|images| {
+                    if images {
+                        vec!["text".into(), "image".into()]
+                    } else {
+                        vec!["text".into()]
+                    }
+                });
                 info.supports_thinking = Some(self.config.thinking);
                 info
             })
@@ -927,6 +940,10 @@ impl AgentProvider for AcpProvider {
         capabilities.thinking =
             self.config.thinking || self.shared.thinking_seen.load(Ordering::SeqCst);
         capabilities.tools = true;
+        if let Some(learned) = self.learned() {
+            capabilities.images = learned.images;
+            capabilities.images_source = ImageSupportSource::Reported;
+        }
         // Hooks are `none`: `before_turn` is never asked, and the Agent Client Protocol
         // has no per-turn effort field in `session/prompt` (contract v10).
         capabilities.reasoning_effort = false;

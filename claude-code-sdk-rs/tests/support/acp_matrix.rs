@@ -70,6 +70,7 @@ pub const ACP_BEHAVIOURS: &[&str] = &[
     "context_window",
     "secret_isolation",
     "images_fallback",
+    "images_source",
     "hooks_fallback",
     "subagents_fallback",
     "compaction_signal_fallback",

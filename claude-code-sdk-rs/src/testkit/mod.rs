@@ -71,6 +71,7 @@ pub fn full_capabilities() -> Capabilities {
     capabilities.compaction_model = true;
     capabilities.thinking = true;
     capabilities.images = true;
+    capabilities.images_source = crate::agent::ImageSupportSource::Adapter;
     capabilities.tools = true;
     capabilities.context_window = Some(ContextWindow {
         value: 200_000,

@@ -45,7 +45,7 @@ use super::wire::{
     TurnStartParams, TurnStartResult, UserInput,
 };
 use crate::agent::{
-    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream,
+    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, InputBlock,
     InterruptOutcome, InterruptScope, PermissionDecision, PermissionScope, PolicyDecision,
     PolicyMode, ProcessDiagnostic, ProviderError, ProviderKind, QuestionAnswer, ResumeToken,
     SessionLimits, StopReason, ToolPolicy, TurnInput,
@@ -170,6 +170,7 @@ impl State {
 /// What a session shares with its pump.
 pub(crate) struct Core {
     pub(crate) capabilities: Capabilities,
+    image_models: std::collections::BTreeMap<String, bool>,
     process: Arc<Process>,
     thread_id: String,
     cwd: String,
@@ -185,6 +186,7 @@ pub(crate) struct Core {
 /// Everything `open` / `resume` hand over to build a session.
 pub(crate) struct CoreParts {
     pub(crate) capabilities: Capabilities,
+    pub(crate) image_models: std::collections::BTreeMap<String, bool>,
     pub(crate) process: Arc<Process>,
     pub(crate) settings: Arc<CodexConfig>,
     pub(crate) thread_id: String,
@@ -229,6 +231,7 @@ impl Core {
         }
         let core = Arc::new(Self {
             capabilities: parts.capabilities,
+            image_models: parts.image_models,
             process: parts.process,
             thread_id: parts.thread_id,
             cwd: parts.cwd,
@@ -461,8 +464,7 @@ impl Core {
         self.wake.notify_waiters();
     }
 
-    fn turn_params(&self, input: &TurnInput) -> TurnStartParams {
-        let state = self.lock();
+    fn turn_params(&self, state: &State, input: &TurnInput) -> TurnStartParams {
         let (approval, sandbox) = policy_axes(state.policy.mode);
         let sandbox_policy = match sandbox {
             SandboxMode::ReadOnly => SandboxPolicy::ReadOnly,
@@ -478,9 +480,20 @@ impl Core {
         };
         TurnStartParams {
             thread_id: self.thread_id.clone(),
-            input: vec![UserInput::Text {
-                text: input.joined_text(),
-            }],
+            input: input
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    InputBlock::Text { text } if text.is_empty() => None,
+                    InputBlock::Text { text } => Some(UserInput::Text { text: text.clone() }),
+                    InputBlock::Image {
+                        media_type,
+                        data_base64,
+                    } => Some(UserInput::Image {
+                        url: format!("data:{media_type};base64,{data_base64}"),
+                    }),
+                })
+                .collect(),
             model: state.model.clone(),
             approval_policy: Some(approval),
             sandbox_policy: Some(sandbox_policy),
@@ -578,13 +591,15 @@ impl AgentSession for CodexSession {
     async fn send_turn(&self, input: TurnInput) -> Result<EventStream, ProviderError> {
         self.core.usable()?;
         if input.has_images() {
-            return Err(ProviderError::unsupported("images"));
+            // Reuse the SDK's conservative, checked MIME/base64/size contract.
+            // It writes nothing and creates no temporary file.
+            crate::providers::claude_code::input::content_blocks(&input)?;
         }
-        if input.joined_text().trim().is_empty() {
+        if input.joined_text().trim().is_empty() && !input.has_images() {
             return Err(ProviderError::invalid("a turn needs some text"));
         }
         let (sender, receiver) = mpsc::unbounded_channel();
-        let seq = {
+        let (seq, params) = {
             let mut state = self.core.lock();
             if state.closed {
                 return Err(ProviderError::Closed);
@@ -592,15 +607,27 @@ impl AgentSession for CodexSession {
             if state.turn.is_some() {
                 return Err(ProviderError::TurnInProgress);
             }
+            if input.has_images()
+                && !state
+                    .model
+                    .as_deref()
+                    .and_then(|model| self.core.image_models.get(model))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return Err(ProviderError::unsupported("images"));
+            }
+            // No set_model can interleave between the gate and this wire snapshot.
+            let params = self.core.turn_params(&state, &input);
             state.turn = Some(sender);
             state.turn_id = None;
             state.stop = None;
             state.turn_seq += 1;
             state.map.begin_turn();
-            state.turn_seq
+            (state.turn_seq, params)
         };
-        let params = serde_json::to_value(self.core.turn_params(&input))
-            .map_err(|_| ProviderError::protocol("turn parameters"))?;
+        let params =
+            serde_json::to_value(params).map_err(|_| ProviderError::protocol("turn parameters"))?;
         let started = self
             .core
             .process
