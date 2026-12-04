@@ -103,6 +103,20 @@ directories it derives (workspace membership) and the ones a caller names, store
 list on the session (so opening, delegation, engine switch and resume all read the same one), and
 reports what changed in the opening's `notices`.
 
+**Working directory across a resume.** The declared `cwd` keeps anchoring the project; alongside
+it, the backend records its effective spelling (`cwd_effective`) atomically at the opening,
+before any tool can start. A resume / switch / restart verifies the declared `cwd` against that
+reference: gone, denied, or no longer resolving to it → refused by name; a pre-reference session
+whose `cwd` runs through a custom link → refused with an explicit reopen (never silently
+followed, never silently re-anchored); a legacy plain `cwd` resumes. The absence of proof for a
+pre-reference link is documented, not guessed. A remote session's path is never canonicalized
+with the local filesystem.
+
+**System aliases are pairs, not names.** A symlink is silenced as "the operating system's" only
+when both its name and its target match a recognized pair for that OS (`system_alias_pairs`,
+macOS: `/tmp`→`/private/tmp`, `/var`→`/private/var`, `/etc`→`/private/etc`, `/home`→`/System/Volumes/Data/home`;
+Linux: none by default). A chosen link bearing a system name on another OS is announced.
+
 **Verified here.** `cargo test -p nexus-claude --test codex_roots` (against `fake_codex`, no
 connection, no paid turn): the symlinked working directory reaches `thread/start` as the real
 tree and the alias never reaches the wire; `writableRoots` carries the effective working

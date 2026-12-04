@@ -121,18 +121,50 @@ impl std::fmt::Display for RootProblem {
 
 impl std::error::Error for RootProblem {}
 
-/// The operating system's own symlinked prefixes: nobody chose them, so they are never news.
-const SYSTEM_ALIASES: &[&str] = &[
-    "/var",
-    "/tmp",
-    "/etc",
-    "/home",
-    "/private/var",
-    "/private/tmp",
-    "/private/etc",
-];
+/// The system's own symlinked prefixes, as `(name, target)` PAIRS, recognized only on the OS
+/// where the operating system puts them there. A NAME alone is not enough: on Linux `/home` is
+/// normally a real directory, and a chosen link there must be announced; on macOS `/home` is a
+/// system link to the data volume. The pair rule silences exactly the links the OS made.
+#[cfg(target_os = "macos")]
+pub fn system_alias_pairs() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("/tmp", "/private/tmp"),
+        ("/var", "/private/var"),
+        ("/etc", "/private/etc"),
+        ("/home", "/System/Volumes/Data/home"),
+    ]
+}
 
-/// The OUTERMOST component of `path` that is a symlink, ignoring the system's own prefixes.
+/// No pair is recognized by default on other operating systems: a symlink there is announced.
+#[cfg(not(target_os = "macos"))]
+pub fn system_alias_pairs() -> &'static [(&'static str, &'static str)] {
+    &[]
+}
+
+/// Whether `path` is a symlink the OPERATING SYSTEM made, for the given pairs. Pure in `pairs`
+/// so the rule is testable without touching the machine.
+pub fn is_recognized_system_alias(path: &Path, pairs: &[(&str, &str)]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    pairs
+        .iter()
+        .any(|(name, expected)| Path::new(name) == path && Path::new(expected) == target)
+}
+
+/// [`is_recognized_system_alias`] with this operating system's pairs.
+pub fn is_system_alias(path: &Path) -> bool {
+    is_recognized_system_alias(path, system_alias_pairs())
+}
+
+/// The OUTERMOST component of `path` that is a symlink the PERSON chose, not one the operating
+/// system made.
 ///
 /// Lexical ancestors: an aliased PARENT is exactly what must be found — `/root/alias/project`
 /// is one alias, not a plain path, and detecting only the last component missed every case
@@ -140,7 +172,7 @@ const SYSTEM_ALIASES: &[&str] = &[
 fn alias_component(path: &Path) -> Option<PathBuf> {
     let mut found: Option<PathBuf> = None;
     for ancestor in path.ancestors() {
-        if SYSTEM_ALIASES.contains(&ancestor.to_string_lossy().as_ref()) {
+        if is_system_alias(ancestor) {
             continue;
         }
         let is_link = std::fs::symlink_metadata(ancestor)
@@ -420,5 +452,42 @@ mod tests {
             vec![(through_alias, roots.cwd.clone())],
             "the aliased parent is said, not silently accepted"
         );
+    }
+
+    /// On a system with no recognized pair, NO name is silenced: a chosen link anywhere — even
+    /// one named like a system prefix on another OS — is announced. The fake Linux `/home` case.
+    #[test]
+    fn on_linux_no_pair_is_recognized_by_default() {
+        #[cfg(target_os = "macos")]
+        assert!(system_alias_pairs().contains(&("/home", "/System/Volumes/Data/home")));
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            system_alias_pairs().is_empty(),
+            "Linux recognises no pair by default"
+        );
+    }
+
+    /// The matcher is pure in its pairs: a link is a system alias only when BOTH its name and
+    /// its target match a recognized pair.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_system_only_when_name_and_target_match() {
+        let bench = Bench::new();
+        let target = bench.child("real-target");
+        let link = bench.link("chosen-link", &target);
+        let target_str = target.to_string_lossy().into_owned();
+
+        assert!(is_recognized_system_alias(
+            &link,
+            &[("/chosen-link", target_str.as_str())]
+        ));
+        assert!(!is_recognized_system_alias(
+            &link,
+            &[("/chosen-link", "/somewhere/else")]
+        ));
+        assert!(!is_recognized_system_alias(
+            &link,
+            &[("/home", target_str.as_str())]
+        ));
     }
 }
