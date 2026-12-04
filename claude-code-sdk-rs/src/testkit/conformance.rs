@@ -816,12 +816,10 @@ pub fn check_stream_invariants(
                     incomplete.push(id.clone());
                 }
             },
-            AgentEvent::ToolResult { id, .. } => {
-                if !known_tool_calls.contains(id) {
-                    problems.push(format!(
-                        "event #{index}: orphan `tool_result`: no `tool_call` with id `{id}` was emitted before"
-                    ));
-                }
+            AgentEvent::ToolResult { id, .. } if !known_tool_calls.contains(id) => {
+                problems.push(format!(
+                    "event #{index}: orphan `tool_result`: no `tool_call` with id `{id}` was emitted before"
+                ));
             },
             AgentEvent::PermissionAsk {
                 tool_call_id,
