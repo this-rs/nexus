@@ -787,9 +787,13 @@ mod tests {
         let dir = scratch_dir("resolve");
         let tool = dir.join("nexus-fake-tool");
         std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
-        let found = find_in(OsStr::new("nexus-fake-tool"), std::slice::from_ref(&dir));
+        let found = find_in_in(
+            OsStr::new("nexus-fake-tool"),
+            std::slice::from_ref(&dir),
+            None,
+        );
         assert_eq!(found.as_deref(), Some(tool.as_path()));
-        let missing = find_in(OsStr::new("nexus-absent"), std::slice::from_ref(&dir));
+        let missing = find_in_in(OsStr::new("nexus-absent"), std::slice::from_ref(&dir), None);
         assert_eq!(missing, None);
         // An explicit path is never searched: it is used as given.
         let explicit = resolve_program_in(
