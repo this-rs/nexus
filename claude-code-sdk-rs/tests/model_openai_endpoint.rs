@@ -1328,7 +1328,11 @@ async fn the_catalogue_decides_vision_before_any_pixel_is_sent() {
         ]));
         let probe = endpoint(&server, probing()).probe("m").await.unwrap();
         assert_eq!(probe.images, Some(expected), "{modality}");
-        assert_eq!(probe.images_source, ImageSupportSource::Catalog, "{modality}");
+        assert_eq!(
+            probe.images_source,
+            ImageSupportSource::Catalog,
+            "{modality}"
+        );
         // One request only, the tool probe: the pixel was never sent.
         let bodies = chat_bodies(&server);
         assert_eq!(bodies.len(), 1, "{modality}: {bodies:?}");
