@@ -8,7 +8,7 @@
 # than implicit; binaries, `mod.rs` and re-exporting `lib.rs`
 # files legitimately live there.
 #
-# 19 diagrams, 625/346 source files claimed, 3 unclaimed.
+# 19 diagrams, 626/346 source files claimed, 3 unclaimed.
 
 diagrams:
   - name: nexus-agent-contract
@@ -21,7 +21,7 @@ diagrams:
       - claude-code-sdk-rs/tests/agent_registry.rs
   - name: nexus-agent-providers
     file: nexus-agent-providers.mmd
-    verified: f5798de4
+    verified: 4ebf180f
     covers:
       - docs/diagrams/nexus-agent-providers.mmd
       - docs/harness-consolidation-2026-10-05.md
@@ -144,9 +144,10 @@ diagrams:
       - claude-code-sdk-rs/src/bin/fake_claude.rs
   - name: nexus-sdk-transport
     file: nexus-sdk-transport.mmd
-    verified: f5798de4
+    verified: 4ebf180f
     covers:
       - claude-code-sdk-rs/src/transport/*.rs
+      - claude-code-sdk-rs/tests/claude_path_boundary.rs
   - name: nexus-sdk-types
     file: nexus-sdk-types.mmd
     verified: 2026-10-21

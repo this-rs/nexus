@@ -1,6 +1,6 @@
 %% name: nexus-sdk-transport
-%% covers: claude-code-sdk-rs/src/transport/*.rs
-%% verified: f5798de4
+%% covers: claude-code-sdk-rs/src/transport/*.rs, claude-code-sdk-rs/tests/claude_path_boundary.rs
+%% verified: 4ebf180f
 flowchart TD
     subgraph legend["Légende"]
         direction LR
@@ -43,9 +43,9 @@ flowchart TD
     %% ===================================================================
     subgraph lookup["Localiser le CLI — subprocess.rs"]
         direction TB
-        CTOR["✅ SubprocessTransport::new, new_async,<br/>with_cli_path, for_print_mode<br/><i>vérifié : options.cli_path court-circuite la recherche</i>"]
-        EXPLICIT["✅ chemin explicite adopté tel quel<br/>for_print_mode l’honore depuis le correctif<br/><i>vérifié : test rejoué sans le correctif</i>"]
-        FIND["✅ find_claude_cli<br/><i>vérifié : PATH et HOME en bac à sable,<br/>binaires plantés dans un tempdir</i>"]
+        CTOR["✅ SubprocessTransport::new, new_async,<br/>with_cli_path, for_print_mode : LocalCliContext PATH/cwd gelé<br/><i>vérifié : vrais constructeurs + fake_claude, claude_path_boundary sur source 4ebf180f</i>"]
+        EXPLICIT["✅ LocalCliContext::explicit_cli / find_name : nom configuré cherché sur le PATH capturé, candidats absolus dans l’ordre et contrôles executable/PATHEXT ; chemin relatif contre cwd, absolu gardé.<br/>Nom absent : ConfigError, sans autre CLI ni téléchargement ; with_cli_path refuse connect avant sonde.<br/><i>vérifié : noms, chemins relatifs, cwd contenant : et refus durable, claude_path_boundary</i>"]
+        FIND["✅ resolve_cli_path_in sans cli_path : find_name sur le PATH capturé, puis repli historique find_claude_cli (host/cache/install) ; ce repli n’est pas retiré.<br/><i>vérifié : 4 entrées de découverte dans claude_path_boundary ; cache/install : fixtures historiques</i>"]
         FOUNDPATH["✅ trouvé sur le PATH<br/><i>vérifié : binaire planté sur un PATH bac à sable</i>"]
         FOUNDCACHE["✅ CLI auto-téléchargé, dans le cache du SDK<br/><i>vérifié : fichier planté au chemin rendu par get_cached_cli_path</i>"]
         FOUNDLOC["✅ installation native sous HOME<br/><i>vérifié : fichier planté sous un HOME bac à sable</i>"]
@@ -53,11 +53,11 @@ flowchart TD
         ERRLIST["✅ CliNotFound, diagnostic npm install -g<br/>plus tous les chemins essayés<br/><i>vérifié : faux node planté sur le PATH</i>"]
         ERRHOME["🟠 CliNotFound « Unable to determine home directory »<br/>inatteignable depuis un test : sans HOME,<br/>dirs retombe sur getpwuid et réussit"]
         DOWNLOAD["⚪ cli_download::download_cli<br/>réseau : hors test"]
-        LAUNCHCTX["✅ LaunchContext : PATH capturé (absence comprise), cwd du lancement pour entrées relatives ; résolution du programme et PATH enfant à partir du même contexte. PATH explicite non vide prioritaire, aucun nouveau grant HOME/SSH.<br/>La découverte Claude Code garde son repli historique cache/host/install si aucun CLI du contexte : ce lot ne promet pas ce refus.<br/><i>vérifié : --lib transport, 108 tests verts sur source f579 ; 1272 lib all-features verts, 2 ignorés ; HOME/XDG temporaires</i>"]
+        LAUNCHCTX["✅ LaunchContext + LocalCliContext : même programme/PATH/cwd pour préflight et ouverture, interpréteur env-based compris ; options.env hors préflight sauf PATH, aucun nouveau grant HOME/SSH.<br/>query_print_mode partage résolution et builder mais n’a PAS de préflight.<br/><i>source 4ebf180f : 6 tests Cargo = 5 parents fonctionnels + entrée enfant neutre ; 24 sous-cas isolés ; transport 108 verts ; lib all-features 1272 verts et 2 ignorés ; HOME/XDG temporaires. Mutant programme B : 1 enfant new rouge puis restauration verte ; traces existantes revalidées, ancien script exit1 conservé, aucun nouveau Cargo au recheck. Pas d’attestation Windows/compte/SSH/TOCTOU.</i>"]
         CTOR --- LAUNCHCTX
         CTOR -->|"options.cli_path présent"| EXPLICIT
         CTOR -->|"absent"| FIND
-        CTOR -->|"new_async, auto_download_cli<br/>et recherche échouée"| DOWNLOAD
+        CTOR -->|"new_async, cli_path absent,<br/>auto_download_cli et recherche échouée"| DOWNLOAD
         FIND -->|"1. which claude puis claude-code"| FOUNDPATH
         FIND -->|"2. get_cached_cli_path,<br/>exists ET is_file"| FOUNDCACHE
         FIND -->|"3. liste sous HOME ;<br/>un répertoire du bon nom est refusé"| FOUNDLOC
@@ -73,7 +73,7 @@ flowchart TD
         direction TB
         CONNECT["✅ Transport::connect<br/><i>vérifié : faux CLI, src/bin/fake_claude.rs</i>"]
         IDEMPOTENT["✅ Ok sans second enfant<br/><i>vérifié : child_pid inchangé</i>"]
-        VERSION["✅ check_cli_version puis get_cli_version<br/>puis SemVer::parse<br/><i>vérifié : version lue dans un fichier voisin du binaire</i>"]
+        VERSION["✅ check_cli_version → read_cli_version(LocalCliContext::command), puis SemVer::parse : mêmes programme, PATH et cwd que l’ouverture ; pas de copie générale de options.env.<br/><i>vérifié : claude_path_boundary, marqueurs exacts version/ouverture et canari absent de la sonde ; query sans préflight</i>"]
         OLDWARN["🔴 warn seulement, connect réussit quand même<br/>check_cli_version rend un Result qui ne peut jamais<br/>être Err, donc le if let Err de connect est mort<br/><i>test rouge laissé en ignore</i>"]
         NOVER["✅ version illisible → None, aucun diagnostic<br/>jamais 0.0.0, qui ferait croire à un CLI antique<br/><i>vérifié : version « nightly-build » en fichier voisin</i>"]
         SPAWN["✅ spawn_process<br/><i>vérifié : faux CLI réellement lancé</i>"]
@@ -105,7 +105,7 @@ flowchart TD
         ENVDEF["🟠 ClaudeCodeOptions::env_policy vaut InheritAll par défaut (comportement historique) ;<br/>la liste blanche devient le défaut par ClaudeCodeProvider (façade agent), pas ici<br/><i>vérifié : default_policy_still_inherits_the_host_environment</i>"]
         MCPFILE["✅ mcp_config_via_file : la config MCP (identifiants des serveurs) va dans un fichier 0600<br/>d’un répertoire 0700 (SecretFile), --mcp-config reçoit le chemin ; supprimé à disconnect, au Drop, et à la fin de stdout en mode print ;<br/>échec d’écriture = erreur, jamais de repli sur argv<br/><i>vérifié : tests/transport_env_allowlist.rs (3 tests, dont le témoin « inline par défaut ») ; print : print_mode_honours_mcp_config_via_file</i>"]
         PMNATIVE["✅ permission_mode_native : une chaîne (auto, dontAsk, manual) remplace l'énum au lieu de s'y ajouter dans --permission-mode ; None = rendu de l'énum inchangé<br/><i>vérifié : --lib transport::subprocess build_command_writes_a_native_permission_mode_verbatim (un seul --permission-mode, témoin sans chaîne)</i>"]
-        VERPROBE["🔴 get_cli_version_with_policy : la sonde --version suit la même politique d’environnement —<br/>écrit, SANS test (le faux CLI répond à --version avant d’enregistrer son environnement)"]
+        VERPROBE["✅ sonde de session : read_cli_version avec LocalCliContext::command ; le canari de options.env est absent du préflight et présent à l’ouverture.<br/>API standalone get_cli_version_with_policy inchangée.<br/><i>vérifié : claude_path_boundary, shim et interpréteur distingués ; fixtures locales source 4ebf180f</i>"]
         UNIQUE["✅ build_cli_command(cli_path, options, mode, fichier MCP, fichiers de prompt) : UN seul constructeur,<br/>appelé par build_command (flux) ET par query() (print) ; produit arguments, répertoire et environnement<br/>mcp_secret_file écrit le fichier MCP quand l’option le demande, l’appelant le garde en vie<br/><i>vérifié : quatre fixtures d’argv enregistrées AVANT le refactor (flux identique, print identique à l’ordre près, même multiset) ;<br/>tests/print_mode_unified.rs — rouge constaté : print ignorait --settings, --add-dir, --fork-session, permission_mode_native<br/>et laissait les secrets MCP sur argv malgré mcp_config_via_file</i>"]
         PRINTMODE["✅ mode Print : pas de --input-format ; --setting-sources seulement si l’appelant a choisi des sources<br/>(une valeur vide couperait le chargement des réglages) ; --print -- prompt en dernier ;<br/>stdin, groupe de processus et CLAUDE_CODE_ENTRYPOINT restent à l’appelant<br/><i>vérifié : print_mode_line_keeps_its_shape</i>"]
         ALWAYS --- UNIQUE

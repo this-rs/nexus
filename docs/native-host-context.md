@@ -78,8 +78,53 @@ consumer change; the SDK context alone does not attest it.
 
 Claude Code auto-discovery retains a historical fallback: if the captured session PATH has no
 matching CLI, the SDK can still search its cache, the host lookup and common installation paths.
-This change does not remove that fallback or prove that a missing session-PATH candidate fails
-closed. Configure an explicit executable path when that exact selection is required.
+This fallback belongs to auto-discovery (`cli_path: None`), not to a configured local name.
+It is not a promise that a missing auto-discovery candidate fails closed.
+
+### Claude Code: configured program, preflight and opening
+
+`SubprocessTransport::{new,new_async,with_cli_path,for_print_mode}` capture the local PATH/cwd
+once. A configured bare name is resolved only on that captured PATH; relative PATH entries,
+including empty entries, are searched against the launch cwd, not the service cwd. Each absolute
+candidate is checked with `which` in PATH order, retaining executable/PATHEXT checks without
+serializing the cwd into a PATH string (a valid Unix cwd may contain `:`). A configured path
+with a separator is made absolute against the launch cwd; an absolute path stays explicit.
+
+A missing configured bare name is refused, with no different CLI or automatic download as a
+replacement. `with_cli_path` keeps its `Self` signature and reports that refusal at every
+`connect`, before any version probe. Absolute paths still do not execute at construction;
+ordinary spawn errors for an invalid absolute path are not a fallback to another binary.
+
+The session's version probe and opening use the same frozen program, PATH and cwd, including
+for a `#!/usr/bin/env` interpreter. The preflight keeps its environment policy, but does not
+copy the secret-bearing `options.env` map: only its PATH coordinate is installed. Other
+session variables are added for the actual opening. The standalone version API is unchanged.
+`query()` shares program resolution and the command builder, but has **no version preflight**;
+its fixture therefore expects only an opening marker, not a fictional version launch.
+
+`claude_path_boundary` uses A/B shims and the real `fake_claude` binary, private HOME/XDG and
+isolated subprocesses. It separately records the CLI shim path and its env-based interpreter:
+interpreter A or answer A alone cannot prove that program A ran. Positive openings assert a
+completed fake result, exact launch markers, each actual launch's working directory and the
+presence-only canary gates before the program-path gate. The canary is absent from an actual
+version probe and present at opening. The missing-name case instead requires refusals and no
+shim marker; it does not execute a fake turn.
+There are **six Cargo tests: five functional parent tests plus one child entrypoint that is
+neutral in the normal run**, driving **24 isolated subcases**: 5 configured names + 5 relative
+paths + 4 auto-discovery + 9 colon-cwd cases + 1 missing-name refusal.
+
+The regression fixtures distinguish the actual shim from its interpreter: before the fix,
+program B could use interpreter A and return the expected fake answer. The strict shim-path
+assertion still rejects that launch after checking the interpreter/cwd/canary gates. The
+colon-cwd fixture also failed before the absolute-candidate fix. A separate temporary
+wrong-program control reached the strict B-versus-A assertion, then the restored test passed;
+its archived script-oracle error and corrected trace recheck are recorded separately in the
+HOST-TOOLCHAIN audit, not counted as another successful Cargo run.
+
+These local fake fixtures are **not** Windows, real-account, SSH or installed-binary
+attestation. Freezing launch coordinates is not a filesystem inode lock or a guarantee against
+later symlink/file replacement (TOCTOU). They do not prove backend cache/restart parity, grant
+HOME/SSH access or remove the default Claude auto-discovery fallback.
 
 Codex freezes the resolved harness program **once**, before checking its version. The version
 process receives only the closed instance/session environment, never generated MCP credentials
@@ -93,6 +138,7 @@ synthetic MCP canary is absent from the first environment and present in the sec
 only variable names. These are fixtures, not a real account or a Windows attestation.
 
 ```sh
+cargo test -p nexus-claude --test claude_path_boundary
 cargo test -p nexus-claude --lib transport
 cargo test -p nexus-claude --features provider-codex --test codex_path_boundary
 ```
