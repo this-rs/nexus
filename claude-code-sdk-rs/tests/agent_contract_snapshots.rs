@@ -265,6 +265,16 @@ fn claude_code_like_capabilities() -> Capabilities {
     caps
 }
 
+fn lifecycle_only_capabilities() -> Capabilities {
+    let mut caps = Capabilities::none();
+    let mut points = HookPoints::NONE;
+    points.session_start = true;
+    points.user_prompt_submit = true;
+    points.notification = true;
+    caps.hook_points = Some(points);
+    caps
+}
+
 fn current_snapshot() -> Value {
     let mut events: BTreeMap<&str, Value> = event_samples()
         .iter()
@@ -294,6 +304,9 @@ fn current_snapshot() -> Value {
         "capabilities": {
             "none": Capabilities::none(),
             "claude_code_like": claude_code_like_capabilities(),
+            // Optional fields must be present in at least one golden sample: the
+            // legacy samples omit hook_points and cannot freeze its inner shape.
+            "lifecycle_only": lifecycle_only_capabilities(),
         },
         "tool_policy": ToolPolicy {
             mode: PolicyMode::AutoEdits,
@@ -401,9 +414,14 @@ fn samples_round_trip_and_tags_match_the_accessors() {
         let back: ProviderError = serde_json::from_value(value).unwrap();
         assert_eq!(back, error);
     }
-    let caps = claude_code_like_capabilities();
-    let back: Capabilities = serde_json::from_value(serde_json::to_value(&caps).unwrap()).unwrap();
-    assert_eq!(back, caps);
+    for caps in [
+        claude_code_like_capabilities(),
+        lifecycle_only_capabilities(),
+    ] {
+        let back: Capabilities =
+            serde_json::from_value(serde_json::to_value(&caps).unwrap()).unwrap();
+        assert_eq!(back, caps);
+    }
 }
 
 #[test]

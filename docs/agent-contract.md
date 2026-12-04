@@ -41,7 +41,7 @@ Règle transversale (contrainte `d79436cc`) : **une capacité absente rend `Prov
 ## 2. Traits
 
 ```rust
-pub const CONTRACT_VERSION: u32 = 6;
+pub const CONTRACT_VERSION: u32 = 12;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 
@@ -347,7 +347,7 @@ puis affectation des champs.
 | `secret_isolation` | `bool` | `false` : le registre refuse l'instance pour un projet soumis au consentement (porte A32) ; jamais ouvert « quand même » |
 | `per_session_mcp` | `bool` | `open()` avec `mcp_servers` non vide → `Unsupported { capability: "per_session_mcp" }` |
 | `hooks` | `in_protocol \| command \| none` | Boucle outil/compaction : `none` ⇒ ces trois points de `spec.hooks` sont ignorés + `provider_notice { kind: "hooks_not_supported" }` nommant, point par point, la limite du protocole (`data.points`) et les points servis (`data.honored`) ; repli backend (A7). Les points de cycle de vie servis hors boucle sont dans `hook_points` (cf. `docs/hooks-parity.md`) |
-| `hook_points` | `{session_start, user_prompt_submit, before_stop, before_subagent_stop, notification}` (optionnel) | Absent : chaque point suit `hooks` (`in_protocol` → tous). Présent : seuls les points vrais sont servis ; les autres sont nommés dans la notice `hooks_not_supported`. Un point servi par la capacité et absent de `honored`, ou l'inverse, fait échouer la conformité |
+| `hook_points` | `{session_start, user_prompt_submit, before_stop, before_subagent_stop, notification}` (optionnel, v12) | Absent : chaque point suit `hooks` (`in_protocol` → tous). Présent : seuls les points vrais sont servis ; les autres sont nommés dans la notice `hooks_not_supported`. Un point servi par la capacité et absent de `honored`, ou l'inverse, fait échouer la conformité |
 | `subagents` | `nested \| separate_thread \| none` | `none` : repli par session enfant PO (A18) ; `separate_thread` : les événements de l'enfant portent `parent` = identifiant du fil enfant |
 | `compaction_signal` | `bool` | Aucun `compaction` émis ; le backend ne promet pas de bandeau ; `before_compaction` jamais appelé |
 | `compaction_manual` | `bool` | `compact` → `Unsupported { capability: "compaction_manual" }` (le CLI compacte seul : Claude Code reçoit `/compact` comme un prompt) ; le backend n'offre pas de compaction manuelle. Présent : `compact(instructions)` résume l'historique hors seuil (voir ci-dessous) |
@@ -1461,6 +1461,13 @@ jeton, `add_dirs` ← `extra_dirs`, `env` ← `EnvSpec.set`, `cli_path` ← exte
   des blocs ; même validation conservatrice MIME/base64/5 MiB que l'entrée CLI SDK.
   Les tests fake et schémas prouvent le transport, PAS la vision d'un vrai modèle.
   Un changement de modèle Codex vérifie de nouveau la déclaration avant toute image.
+  **v12** = v11 + `Capabilities::hook_points` optionnel : cinq points de cycle de vie
+  (`session_start`, `user_prompt_submit`, `before_stop`, `before_subagent_stop`, `notification`).
+  Les trois points de boucle restent gouvernés par `hooks` ; en l'absence du nouveau champ,
+  tous les points gardent le sens historique de `hooks`. Le golden v12 contient une capacité
+  partielle où le champ est présent, en plus des exemples historiques où il est omis : son
+  omission dans tous les exemples ne doit pas laisser sa forme interne sans garde de contrat.
+  v11 reste conservé, déjà publié et épinglé par le backend ; le lot hooks ne le réécrit pas.
   Le fichier
   `tests/snapshots/agent_contract_v2.json` est conservé : le backend et le frontend, tant qu'ils sont en
   v2, le copient comme fixture.

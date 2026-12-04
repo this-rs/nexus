@@ -333,7 +333,7 @@ pub struct Capabilities {
     pub per_session_mcp: bool,
     /// How hooks run in the tool/compaction loop.
     pub hooks: HookSupport,
-    /// The lifecycle points of `SessionHooks` served outside that loop (contract v11,
+    /// The lifecycle points of `SessionHooks` served outside that loop (contract v12,
     /// additive). Absent: derived from `hooks` (`InProtocol` → all), so an older
     /// provider or snapshot keeps its meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
