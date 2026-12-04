@@ -1007,7 +1007,7 @@ mod tests {
         let ctx = LaunchContext::from_path(Some("bin".into())).with_cwd(rel.clone());
         let mut cmd = isolated_command_in("tool", &EnvPolicy::allowlist(), &ctx);
         assert!(
-            cmd.as_std().get_program().is_absolute(),
+            Path::new(cmd.as_std().get_program()).is_absolute(),
             "the resolution must be absolute (no double prefix)"
         );
         cmd.current_dir(rel); // a caller sets a RELATIVE cwd, as Codex/ACP do

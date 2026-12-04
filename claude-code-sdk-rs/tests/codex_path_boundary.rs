@@ -10,13 +10,15 @@
 //! The shim writes only the NAMES of its environment variables (never a value), and forwards the
 //! `app-server` protocol to `fake_codex` so the turn still completes.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use nexus_claude::agent::{
-    AgentProvider, AgentSession, CostBasis, McpServerSpec, ModelPrice, PolicyMode, SessionSpec,
-    ToolPolicy, TurnInput,
+    AgentEvent, AgentProvider, AgentSession, CostBasis, McpServerSpec, ModelPrice, PolicyMode,
+    SessionSpec, StopReason, ToolPolicy, TurnInput,
 };
 use nexus_claude::providers::codex::{CodexConfig, CodexProvider, MIN_APP_SERVER_VERSION};
 use tempfile::TempDir;
@@ -142,8 +144,20 @@ impl Bound {
         spec
     }
 
-    fn marker_text(&self) -> String {
-        std::fs::read_to_string(&self.marker).unwrap_or_default()
+    fn assert_boundary(&self) {
+        let version = std::fs::read_to_string(&self.version_dump)
+            .expect("the real preflight must have produced its environment-name dump");
+        assert!(version.lines().any(|name| name == "FAKE_CODEX"));
+        assert!(!version.lines().any(|name| name == "NEXUS_MCP_CANARY"));
+        let app = std::fs::read_to_string(&self.app_dump)
+            .expect("the app-server must have produced its environment-name dump");
+        assert!(app.lines().any(|name| name == "NEXUS_MCP_CANARY"));
+        let marker = std::fs::read_to_string(&self.marker).expect("both launches are recorded");
+        assert_eq!(
+            marker.lines().collect::<Vec<_>>(),
+            vec!["B", "B"],
+            "the preflight and app-server must each run the frozen B shim exactly once"
+        );
     }
 }
 
@@ -153,7 +167,14 @@ async fn one_turn(session: &dyn AgentSession) {
         .await
         .expect("send_turn");
     use futures::StreamExt;
-    while let Some(_event) = stream.next().await {}
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if let AgentEvent::Done { stop_reason, .. } = event {
+            assert_eq!(stop_reason, StopReason::Completed);
+            completed = true;
+        }
+    }
+    assert!(completed, "the fake app-server must complete its turn");
 }
 
 /// Case 1: the preflight and the app-server run the SAME frozen program (B, from the relative
@@ -172,25 +193,7 @@ async fn the_preflight_and_app_server_run_the_same_frozen_program_and_split_the_
     one_turn(&*session).await;
     session.close().await.unwrap();
 
-    let version = std::fs::read_to_string(&bound.version_dump).unwrap_or_default();
-    assert!(
-        !version.contains("NEXUS_MCP_CANARY"),
-        "the preflight must not see the MCP credential: {version:?}"
-    );
-    let app = std::fs::read_to_string(&bound.app_dump).unwrap_or_default();
-    assert!(
-        app.contains("NEXUS_MCP_CANARY"),
-        "the app-server must see it: {app:?}"
-    );
-    let marker = bound.marker_text();
-    assert!(
-        !marker.contains('A'),
-        "the harness must stay frozen on B: {marker:?}"
-    );
-    assert!(
-        marker.contains('B'),
-        "the B shim ran (version + app): {marker:?}"
-    );
+    bound.assert_boundary();
 }
 
 /// Case 2: the MCP env overrides `PATH` to A, but the harness stays on the frozen B — and the
@@ -209,15 +212,5 @@ async fn an_mcp_path_override_does_not_swap_the_harness_binary() {
     one_turn(&*session).await;
     session.close().await.unwrap();
 
-    let marker = bound.marker_text();
-    assert!(
-        !marker.contains('A'),
-        "the app-server must stay on the frozen B even with mcp PATH=A: {marker:?}"
-    );
-    assert!(marker.contains('B'), "the B shim ran: {marker:?}");
-    let version = std::fs::read_to_string(&bound.version_dump).unwrap_or_default();
-    assert!(
-        !version.contains("NEXUS_MCP_CANARY"),
-        "the preflight never gets the MCP credential: {version:?}"
-    );
+    bound.assert_boundary();
 }

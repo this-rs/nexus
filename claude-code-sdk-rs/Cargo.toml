@@ -147,6 +147,10 @@ required-features = ["testkit", "provider-codex"]
 name = "codex_roots"
 required-features = ["provider-codex"]
 
+[[test]]
+name = "codex_path_boundary"
+required-features = ["provider-codex"]
+
 # What the adapter sends, checked offline against the real 0.160.0 schema and answers.
 [[test]]
 name = "codex_real_schema"
