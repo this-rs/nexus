@@ -70,7 +70,15 @@ dès qu'un point est servi (voir §5, dépendance de pin).
 - **Faux processus** (`tests/{codex,acp}_conformance.rs`) : prompt bloqué ⇒ le faux **n'a reçu aucun**
   `turn/start` / `session/prompt` et le flux finit `done { num_turns: 0 }` ; les contextes
   `session_start` puis `user_prompt_submit` forment l'entrée `["START-CTX", "go", "TURN-CTX"]` ;
-  une demande de permission ⇒ `notification` appelée **une** fois, sans que le tour l'attende.
+  une demande de permission ⇒ `notification` appelée **une** fois, sans que le tour l'attende ;
+  un prompt bloqué qui porte aussi un `system_message` garde l'ordre (`hook_system_message` puis
+  `prompt_blocked` puis `done`) sur **le flux réservé**, et le créneau reste utilisable ensuite.
+- **Frontières de tour** : un `interrupt` pendant `user_prompt_submit` termine le tour **sans aucun
+  RPC** (`turn/start` / `session/prompt` / `session/cancel`) et le créneau est rendu ; un `send_turn`
+  **abandonné après l'écriture** ne libère pas le créneau — un second `send_turn` reste
+  `TurnInProgress` jusqu'au terminal du tour réel (le dispatch appartient à une tâche non
+  abandonnable, pas au future de l'appelant). Les contextes de `session_start` et du prompt sont
+  **clonés** et consommés seulement à l'écriture, donc un tour abandonné avant l'envoi les garde.
 
 ## 4. Ce qui n'est pas prouvé, et les limites restantes
 

@@ -429,7 +429,7 @@ impl Scenario {
             Self::MessageImages => &["images", "images_source"],
             Self::SousAgent => &["subagents"],
             Self::Compaction => &["compaction_signal", "compaction_manual", "compaction_model"],
-            Self::HorsTour => &["hooks"],
+            Self::HorsTour => &["hooks", "hook_points"],
             Self::FinUsageCout => &["cost", "context_window"],
             Self::FluxDeltas
             | Self::InterruptionEnFlux
@@ -463,6 +463,14 @@ pub fn capability_present(capabilities: &Capabilities, field: &str) -> bool {
         "secret_isolation" => capabilities.secret_isolation,
         "per_session_mcp" => capabilities.per_session_mcp,
         "hooks" => capabilities.hooks == HookSupport::InProtocol,
+        // The lifecycle points served outside the tool/compaction loop: present as soon
+        // as the provider declares one of them (`hors_tour` checks the declaration
+        // against the notice's `honored`, point by point).
+        "hook_points" => capabilities.hook_points.is_some_and(|points| {
+            HookPoint::ALL
+                .into_iter()
+                .any(|point| !point.in_loop() && points.serves(point))
+        }),
         "subagents" => capabilities.subagents != SubagentSupport::None,
         "compaction_signal" => capabilities.compaction_signal,
         "compaction_manual" => capabilities.compaction_manual,

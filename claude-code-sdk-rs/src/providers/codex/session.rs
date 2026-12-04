@@ -128,7 +128,13 @@ pub(crate) struct State {
     turn: Option<mpsc::UnboundedSender<AgentEvent>>,
     turn_id: Option<String>,
     turn_seq: u64,
+    /// A `turn/start` may have been written: from that moment the turn exists server-side
+    /// even if the `send_turn` future is gone, so the slot can only be released by a
+    /// refusal or the turn's own terminal.
+    dispatched: bool,
     stop: Option<StopCause>,
+    /// What `session_start` added for the model, delivered with the first turn.
+    session_context: Option<String>,
     out_of_band: VecDeque<AgentEvent>,
     out_of_band_dropped: u64,
     out_of_band_taken: bool,
@@ -166,6 +172,7 @@ impl State {
         if terminal {
             self.turn = None;
             self.turn_id = None;
+            self.dispatched = false;
             self.stop = None;
             self.pending.clear();
         }
@@ -233,6 +240,7 @@ impl Core {
             turn: None,
             turn_id: None,
             turn_seq: 0,
+            dispatched: false,
             stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
@@ -337,6 +345,31 @@ impl Core {
         let timeout = self.hook_timeout;
         tokio::spawn(async move {
             let _ = tokio::time::timeout(timeout, hooks.notification(&info)).await;
+        });
+    }
+
+    /// The turn an `interrupt` that arrived before the dispatch ends: nothing left the
+    /// adapter, so the turn is `done interrupted` with no round-trip to cancel.
+    fn stopped_turn(
+        &self,
+        sink: &mpsc::UnboundedSender<AgentEvent>,
+        _cause: StopCause,
+        model: Option<String>,
+    ) {
+        let _ = sink.send(AgentEvent::Done {
+            stop_reason: StopReason::Interrupted,
+            subtype: Some("interrupted".to_owned()),
+            is_error: false,
+            result_text: None,
+            usage: crate::agent::Usage::default(),
+            cost: crate::agent::Cost::default(),
+            duration_ms: 0,
+            duration_api_ms: None,
+            num_turns: 0,
+            model,
+            provider_session_id: Some(self.thread_id.clone()),
+            structured_output: None,
+            error: None,
         });
     }
 
@@ -617,6 +650,14 @@ impl Core {
     }
 
     async fn request_interrupt(&self) -> Result<(), ProviderError> {
+        // Nothing was dispatched yet (the turn is still inside its hook): no turn id can
+        // exist, and waiting five seconds for one would only delay the answer.
+        {
+            let state = self.lock();
+            if state.turn_id.is_none() && !state.dispatched {
+                return Ok(());
+            }
+        }
         // The turn id is known from the `turn/start` answer; wait briefly for the
         // `turn/started` notification in the rare case the stream was read first.
         let turn_id = {
@@ -671,8 +712,9 @@ async fn pump(core: Arc<Core>, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
 /// A `send_turn` future can be dropped while it waits (`interrupt`, a cancelled turn,
 /// a dropped stream). Without this guard the reservation would stay in `State::turn`
 /// for the life of the session and every later `send_turn` would answer
-/// `TurnInProgress`. Disarmed once the turn is real (`turn/start` accepted): from then
-/// on the turn's own terminal event releases the slot.
+/// `TurnInProgress`. It only covers the pre-send window: it is disarmed BEFORE the
+/// dispatch, because from the first byte written the turn may exist server-side and the
+/// slot must stay taken until a refusal or the turn's own terminal.
 struct TurnSlot {
     core: Arc<Core>,
     seq: u64,
@@ -812,16 +854,56 @@ impl AgentSession for CodexSession {
                 tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
             ));
         }
+        // An `interrupt` that arrived while the hook ran: nothing has been dispatched, so
+        // there is nothing to cancel server-side. The turn ends here, interrupted, on the
+        // stream it reserved.
+        let stop = {
+            let state = self.core.lock();
+            if state.turn_seq != seq || state.turn.is_none() {
+                return Err(ProviderError::Closed);
+            }
+            state.stop
+        };
+        if let Some(cause) = stop {
+            let model = {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.turn = None;
+                    state.turn_id = None;
+                }
+                state.model.clone()
+            };
+            slot.disarm();
+            self.core.stopped_turn(&sink, cause, model);
+            drop(sink);
+            return Ok(Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+            ));
+        }
         let params = {
             let mut state = self.core.lock();
             if state.turn_seq != seq || state.turn.is_none() {
                 return Err(ProviderError::Closed);
             }
-            // No set_model can interleave between the gate and this wire snapshot.
+            // The model may have moved while the hook ran (`set_model`): the image gate is
+            // decided HERE, at the same atomic boundary as the wire snapshot, never before
+            // the hook — an image a text-only model cannot read must not reach the wire.
+            if input.has_images()
+                && !state
+                    .model
+                    .as_deref()
+                    .and_then(|model| self.core.image_models.get(model))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return Err(ProviderError::unsupported("images"));
+            }
             let mut params = self.core.turn_params(&state, &input);
             // `session_start`'s context opens the first user message, and
             // `user_prompt_submit`'s follows the prompt, as the native harness does.
-            if let Some(text) = state.session_context.take() {
+            // Both are CLONED here: they are consumed only once a turn is dispatched, so
+            // a turn abandoned before that keeps them for the next one.
+            if let Some(text) = state.session_context.clone() {
                 params.input.insert(0, UserInput::Text { text });
             }
             if let Some(text) = submitted.context_text() {
@@ -833,48 +915,77 @@ impl AgentSession for CodexSession {
         };
         let params = match serde_json::to_value(params) {
             Ok(params) => params,
-            // The reservation is released by `slot` when this function returns.
+            // Nothing was written: the reservation is released by `slot` on return.
             Err(_) => return Err(ProviderError::protocol("turn parameters")),
         };
-        let started = self
-            .core
-            .process
-            .request("turn/start", params, REQUEST_TIMEOUT)
-            .await;
-        let turn_id = match started.and_then(|result| {
-            serde_json::from_value::<TurnStartResult>(result)
-                .map_err(|_| ProviderError::protocol("malformed `turn/start` result"))
-        }) {
-            Ok(result) => result.turn.id,
-            // No stream was handed out: the refusal is the answer of `send_turn`, and
-            // the reservation is released by `slot`.
-            Err(error) => return Err(error),
-        };
-        // The turn is real from here on: its own terminal event clears the slot.
+        // From here on the request may be WRITTEN: the dispatch is handed to an owner a
+        // dropped `send_turn` cannot abandon (a turn may exist server-side, and its events
+        // would otherwise mix with a second turn admitted on a freed slot). The slot is
+        // released by that owner on a refusal, and by the turn's own terminal otherwise.
         slot.disarm();
         {
             let mut state = self.core.lock();
-            if state.turn_seq == seq && state.turn.is_some() && state.turn_id.is_none() {
-                state.turn_id = Some(turn_id);
-                self.core.turn_known.notify_waiters();
-            }
+            state.dispatched = true;
         }
-        if let Some(after_ms) = self.core.turn_timeout_ms {
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                let active = {
-                    let mut state = core.lock();
-                    let active = state.turn_seq == seq && state.turn.is_some();
-                    if active {
-                        state.stop.get_or_insert(StopCause::TimedOut(after_ms));
-                    }
-                    active
+                let started = core
+                    .process
+                    .request("turn/start", params, REQUEST_TIMEOUT)
+                    .await;
+                let turn_id = match started.and_then(|result| {
+                    serde_json::from_value::<TurnStartResult>(result)
+                        .map_err(|_| ProviderError::protocol("malformed `turn/start` result"))
+                }) {
+                    Ok(result) => result.turn.id,
+                    Err(error) => {
+                        // The turn never existed: release the slot this task owns.
+                        let mut state = core.lock();
+                        if state.turn_seq == seq {
+                            state.turn = None;
+                            state.turn_id = None;
+                            state.dispatched = false;
+                        }
+                        let _ = answered.send(Err(error));
+                        return;
+                    },
                 };
-                if active {
-                    let _ = core.request_interrupt().await;
+                {
+                    let mut state = core.lock();
+                    if state.turn_seq == seq && state.turn.is_some() && state.turn_id.is_none() {
+                        state.turn_id = Some(turn_id);
+                        // The first turn has now received what `session_start` held.
+                        state.session_context = None;
+                        core.turn_known.notify_waiters();
+                    }
                 }
+                if let Some(after_ms) = core.turn_timeout_ms {
+                    let core = Arc::clone(&core);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                        let active = {
+                            let mut state = core.lock();
+                            let active = state.turn_seq == seq && state.turn.is_some();
+                            if active {
+                                state.stop.get_or_insert(StopCause::TimedOut(after_ms));
+                            }
+                            active
+                        };
+                        if active {
+                            let _ = core.request_interrupt().await;
+                        }
+                    });
+                }
+                let _ = answered.send(Ok(()));
             });
+        }
+        match answer.await {
+            Ok(Ok(())) => {},
+            // The refusal is the answer of `send_turn`; the owner already released the slot.
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ProviderError::Closed),
         }
         Ok(Box::pin(
             tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),

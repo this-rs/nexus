@@ -1633,6 +1633,10 @@ struct LifecycleHooks {
     session_starts: AtomicU32,
     prompts: AtomicU32,
     notifications: AtomicU32,
+    /// When set, `user_prompt_submit` waits on `gate` before answering: the test holds
+    /// the hook open and decides when it resumes (interrupt, abort).
+    blocking: std::sync::atomic::AtomicBool,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[async_trait]
@@ -1647,6 +1651,11 @@ impl SessionHooks for LifecycleHooks {
 
     async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        if self.blocking.load(Ordering::SeqCst)
+            && let Some(gate) = &self.gate
+        {
+            let _ = gate.acquire().await;
+        }
         let mut reply = HookReply::none();
         reply.block = self.block.clone();
         reply.additional_context = self.prompt_context.clone();
@@ -1823,5 +1832,144 @@ async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
     assert!(matches!(done(&again), AgentEvent::Done { num_turns: 0, .. }));
     assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
     assert!(staging.requests("turn/start").is_empty(), "still no turn/start");
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: an `interrupt` that lands while `user_prompt_submit` runs ends the
+/// turn **before** any dispatch — no `turn/start`, no five-second wait for a turn id
+/// that cannot exist — and the slot is released for the next turn.
+#[tokio::test]
+async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
+    let staging = Staging::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let hooks = Arc::new(LifecycleHooks {
+        blocking: std::sync::atomic::AtomicBool::new(true),
+        gate: Some(Arc::clone(&gate)),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+
+    let sending = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if hooks.prompts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1, "the hook ran");
+
+    let started = std::time::Instant::now();
+    session
+        .interrupt(InterruptScope::Turn)
+        .await
+        .expect("interrupt");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "an interrupt before any dispatch must not wait for a turn id"
+    );
+
+    gate.add_permits(1);
+    let stream = tokio::time::timeout(Duration::from_secs(10), sending)
+        .await
+        .expect("send_turn answers")
+        .expect("the task did not panic")
+        .expect("send_turn returns the reserved stream");
+    let events = collect(stream).await;
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Interrupted,
+                ..
+            }
+        ),
+        "{events:?}"
+    );
+    assert!(
+        staging.requests("turn/start").is_empty(),
+        "a turn interrupted before dispatch sends no `turn/start`: {:?}",
+        staging.requests("turn/start")
+    );
+
+    // The slot was released: the next turn is accepted (and dispatched).
+    hooks.blocking.store(false, Ordering::SeqCst);
+    let next = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.send_turn(TurnInput::text("again")),
+    )
+    .await
+    .expect("send_turn answers");
+    match next {
+        Err(ProviderError::TurnInProgress) => panic!("the slot stayed taken"),
+        _ => {},
+    }
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: once `turn/start` may have been WRITTEN, abandoning `send_turn` must
+/// not free the slot — a turn exists on the provider, and a second turn admitted on the
+/// freed slot would mix its events. The slot is released by the turn's own terminal.
+#[tokio::test]
+async fn an_abandoned_send_keeps_the_slot_until_the_turn_ends() {
+    let staging = Staging::new();
+    let session = staging
+        .provider()
+        .open(staging.spec("interruption_en_flux"))
+        .await
+        .expect("the session opens");
+    let sending = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    // The request is written before the fake stalls on the turn.
+    for _ in 0..400 {
+        if !staging.requests("turn/start").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !staging.requests("turn/start").is_empty(),
+        "the turn reached the provider before the caller abandoned it"
+    );
+    sending.abort();
+    let _ = sending.await;
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("again")),
+    )
+    .await
+    .expect("send_turn answers without waiting for the abandoned turn");
+    assert!(
+        matches!(second, Err(ProviderError::TurnInProgress)),
+        "a displaced turn must still hold the slot"
+    );
+
+    // The abandoned turn ends (interrupt), and its terminal releases the slot.
+    let _ = session.interrupt(InterruptScope::Turn).await;
+    let mut freed = false;
+    for _ in 0..400 {
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.send_turn(TurnInput::text("after")),
+        )
+        .await;
+        match attempt {
+            Ok(Err(ProviderError::TurnInProgress)) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+            _ => {
+                freed = true;
+                break;
+            },
+        }
+    }
+    assert!(freed, "the slot must be released by the turn's terminal");
     let _ = session.close().await;
 }
