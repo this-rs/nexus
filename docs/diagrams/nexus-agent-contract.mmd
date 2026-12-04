@@ -1,8 +1,8 @@
 %% name: nexus-agent-contract
 %% covers: claude-code-sdk-rs/src/agent/*.rs, docs/agent-contract.md, claude-code-sdk-rs/tests/agent_contract_snapshots.rs, claude-code-sdk-rs/tests/agent_registry.rs
-%% verified: b69bedaf
+%% verified: d856a175
 %% ---
-%% b69bedaf : lot hooks — Capabilities.hook_points (23e champ, additif, Option<HookPoints>, absent ⇒ dérivé de hooks) ; HookPoint/HookPoints/HookPointLimit et hooks_not_supported_data nomment, point par point, ce qu'un provider sert et la limite de chaque point non servi ; la notice partitionne honored/points. Matrice de parité = faux seulement.
+%% d856a175 : lot hooks — Capabilities.hook_points (23e champ, additif, Option<HookPoints>, absent ⇒ dérivé de hooks) ; HookPoint/HookPoints/HookPointLimit et hooks_not_supported_data nomment, point par point, ce qu'un provider sert et la limite de chaque point non servi ; la notice partitionne honored/points. Matrice de parité = faux seulement.
 %% 2026-12-04 : tranche images v11 vérifiée hors réseau : image_wire_parity (rouge sans / vert avec), codex_real_schema, agent_contract_snapshots v11 ; pas de vrai tour de vision.
 %% ETAT (2026-11-07, CONTRACT_VERSION = 11 (v11 = images_source avec provenance, ModelInfo.input_modalities optionnel ; v10 = effort de raisonnement par tour : ReasoningEffort { low, medium, high }, TurnDirective::reasoning_effort, Capabilities::reasoning_effort, notice reasoning_effort_ignored ; v9 = quota, QUOTA ; v8 = compaction_directive) ; en 7 : v7 = cinq méthodes à défaut de SessionHooks, les événements de Claude Code (ISO1) ; v6 = AgentSession::compact (ISO3-a) ; v5 = + ModelEndpoint::probe_images à défaut, décision images par modèle du natif — instantané v5 identique à v4 hors version ; Claude Code images = true, local et SSH (A12 révisée : une valeur de capacité, aucune forme, version inchangée) ; v4 : + SessionHooks::before_turn, TurnContext, TurnDirective) ; au 2026-10-05 : `claude-code-sdk-rs/src/agent/` existe : types, traits ET registre (registry.rs) ;
 %%   des providers l'implémentent (claude_code, native, codex, acp : voir nexus-agent-providers). Vérifié par : cargo test -p nexus-claude --lib agent:: ;
