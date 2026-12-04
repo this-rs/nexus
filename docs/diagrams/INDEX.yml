@@ -162,7 +162,7 @@ diagrams:
       - claude-code-sdk-rs/src/token_tracker.rs
   - name: nexus-tools
     file: nexus-tools.mmd
-    verified: 2026-10-12
+    verified: 2026-12-04
     covers:
       - nexus-tools/src/*.rs
       - nexus-tools/src/files/*.rs
