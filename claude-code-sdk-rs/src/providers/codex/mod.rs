@@ -1252,6 +1252,8 @@ fn env_name(parts: &[&str]) -> String {
         .collect()
 }
 
+type LaunchEnvironment = Vec<(String, String)>;
+
 /// Splits the launch environment of a session (HOST-TOOLCHAIN secret boundary, review of
 /// 365dfad5): the VERSION preflight gets a CLOSED minimal context — instance vars plus the
 /// session's own — so it sees the SAME PATH/cwd as the app-server but NEVER the MCP env's
@@ -1261,7 +1263,7 @@ fn split_launch_env(
     instance: &[(String, String)],
     session: &std::collections::BTreeMap<String, String>,
     mcp_env: &std::collections::BTreeMap<String, String>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
+) -> (LaunchEnvironment, LaunchEnvironment) {
     let mut version = instance.to_vec();
     version.extend(session.iter().map(|(n, v)| (n.clone(), v.clone())));
     let mut app = version.clone();

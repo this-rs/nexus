@@ -2183,8 +2183,10 @@ mod tests {
         let session = tempfile::tempdir().unwrap();
         let explicit = session.path().join("pinned-claude");
         std::fs::write(&explicit, b"#!/bin/sh\n").unwrap();
-        let mut options = ClaudeCodeOptions::default();
-        options.cli_path = Some(explicit.clone());
+        let mut options = ClaudeCodeOptions {
+            cli_path: Some(explicit.clone()),
+            ..Default::default()
+        };
         options.env.insert(
             "PATH".to_string(),
             session.path().to_string_lossy().into_owned(),
