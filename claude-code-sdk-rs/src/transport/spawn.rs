@@ -456,6 +456,15 @@ impl LaunchContext {
         )
     }
 
+    /// The program a launch runs, resolved ONCE under this context: an explicit path (containing
+    /// a separator) is returned as-is; a bare name is looked up in the context's `PATH` (with the
+    /// launch cwd for relative entries); an unknown name comes back bare so spawn reports
+    /// `NotFound`. This is what the adapters use to FREEZE the harness binary before the preflight
+    /// and the app-server run it, so the MCP env cannot swap it (review of 094da84e).
+    pub(crate) fn resolve_program(&self, program: &OsStr, policy: &EnvPolicy) -> PathBuf {
+        resolve_program_in(program, policy, self)
+    }
+
     /// The `PATH` to search: what was captured. Never re-read from the host.
     fn effective_path(&self) -> std::ffi::OsString {
         self.path.clone().unwrap_or_default()

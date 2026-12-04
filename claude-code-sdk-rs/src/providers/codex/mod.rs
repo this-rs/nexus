@@ -468,11 +468,12 @@ impl CodexProvider {
     /// the version check and the session cannot pick two binaries (review of eb325).
     async fn run_version(
         &self,
+        program: std::path::PathBuf,
         env: Vec<(String, String)>,
         cwd: std::path::PathBuf,
     ) -> Result<String, ProviderError> {
         let launch = Launch {
-            program: self.config.program.clone(),
+            program,
             args: vec!["--version".to_owned()],
             env_policy: self.base_policy(&[]),
             env,
@@ -510,10 +511,13 @@ impl CodexProvider {
     /// versions the same binary from the same place.
     async fn checked_version(
         &self,
+        program: &std::path::Path,
         env: &[(String, String)],
         cwd: &std::path::Path,
     ) -> Result<String, ProviderError> {
-        let output = self.run_version(env.to_vec(), cwd.to_path_buf()).await?;
+        let output = self
+            .run_version(program.to_path_buf(), env.to_vec(), cwd.to_path_buf())
+            .await?;
         let found = parse_version(&output)
             .ok_or_else(|| ProviderError::protocol("`codex --version` printed no version"))?;
         let minimum = parse_version(MIN_APP_SERVER_VERSION).unwrap_or((0, 0, 0));
@@ -617,7 +621,8 @@ impl CodexProvider {
         // has no session, so it versions the instance's own environment (as it launches); its
         // cwd is the server's (the home dir is created only just after).
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-        self.checked_version(&self.instance_env(), &cwd).await?;
+        self.checked_version(&self.config.program, &self.instance_env(), &cwd)
+            .await?;
         self.ensure_home()?;
         let launch = Launch {
             program: self.config.program.clone(),
@@ -691,7 +696,17 @@ impl CodexProvider {
         // --version` must not receive a token (review of 365dfad5).
         let (version_env, mut env) =
             split_launch_env(&self.instance_env(), &spec.env.set, &mcp.env);
-        self.checked_version(&version_env, &spec.cwd).await?;
+        // FREEZE the harness binary once from instance+session env/cwd, BEFORE the version check,
+        // so `--version` and the `app-server` run the SAME program — the MCP env (which may set
+        // PATH) must not choose a different one (review of 094da84e).
+        let program = resolve_program(
+            &self.config.program,
+            &self.base_policy(&[]),
+            &version_env,
+            &spec.cwd,
+        );
+        self.checked_version(&program, &version_env, &spec.cwd)
+            .await?;
         let model = spec
             .model
             .clone()
@@ -711,7 +726,9 @@ impl CodexProvider {
         }
         args.push("app-server".to_owned());
         let launch = Launch {
-            program: self.config.program.clone(),
+            // The SAME frozen program the version check ran, not `config.program` re-resolved
+            // under the (possibly MCP-PATH-overridden) app env.
+            program,
             args,
             env_policy: self.base_policy(&spec.env.inherit),
             env,
@@ -984,7 +1001,10 @@ impl AgentProvider for CodexProvider {
 
     async fn health(&self) -> ProviderHealth {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-        let output = match self.run_version(self.instance_env(), cwd).await {
+        let output = match self
+            .run_version(self.config.program.clone(), self.instance_env(), cwd)
+            .await
+        {
             Ok(output) => output,
             Err(error) => return ProviderHealth::unavailable(error),
         };
@@ -1249,6 +1269,20 @@ fn split_launch_env(
     (version, app)
 }
 
+/// Resolves the codex binary ONCE from `env` + `cwd`, so `--version` and the `app-server` run the
+/// SAME program — the MCP env (which may set `PATH`) must not choose a different harness binary
+/// (review of 094da84e). An explicit `config.program` (with a separator) is used as-is.
+fn resolve_program(
+    config_program: &std::path::Path,
+    policy: &EnvPolicy,
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+) -> std::path::PathBuf {
+    let context = crate::transport::spawn::LaunchContext::from_env(env.iter().map(|(n, v)| (n, v)))
+        .with_cwd(cwd.to_path_buf());
+    context.resolve_program(config_program.as_os_str(), policy)
+}
+
 /// Builds the `-c` overrides and the secret environment of the MCP servers.
 ///
 /// Refuses (`invalid_request`, nothing echoed): a server name that is not
@@ -1482,7 +1516,10 @@ mod tests {
         let cwd = std::env::temp_dir();
         // Simple absolute PATH: old is rejected as UNSUPPORTED (not a spawn ENOENT).
         let old_env = vec![("PATH".to_string(), a.path().to_string_lossy().into_owned())];
-        let err = provider.checked_version(&old_env, &cwd).await.unwrap_err();
+        let err = provider
+            .checked_version(&provider.config.program, &old_env, &cwd)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.kind(),
             "unsupported",
@@ -1494,12 +1531,15 @@ mod tests {
             format!("bin:{}", a.path().to_string_lossy().into_owned()),
         )];
         assert!(
-            provider.checked_version(&rel_env, b.path()).await.is_ok(),
+            provider
+                .checked_version(&provider.config.program, &rel_env, b.path())
+                .await
+                .is_ok(),
             "cwd B resolves the relative bin -> B/bin/codex (supported)"
         );
         // The SAME PATH + cwd A: A/bin is absent, the absolute A/codex (old) is unsupported.
         let err = provider
-            .checked_version(&rel_env, a.path())
+            .checked_version(&provider.config.program, &rel_env, a.path())
             .await
             .unwrap_err();
         assert_eq!(
@@ -1569,7 +1609,7 @@ mod tests {
             version_dump.to_string_lossy().into_owned(),
         ));
         let _ = provider
-            .run_version(version_env, cwd.clone())
+            .run_version(provider.config.program.clone(), version_env, cwd.clone())
             .await
             .unwrap();
         let version_names = std::fs::read_to_string(&version_dump).unwrap();
@@ -1584,7 +1624,10 @@ mod tests {
             "NEXUS_DUMP".to_string(),
             app_dump.to_string_lossy().into_owned(),
         ));
-        let _ = provider.run_version(app_env, cwd).await.unwrap();
+        let _ = provider
+            .run_version(provider.config.program.clone(), app_env, cwd)
+            .await
+            .unwrap();
         let app_names = std::fs::read_to_string(&app_dump).unwrap();
         assert!(
             app_names.contains("NEXUS_MCP_CANARY"),
