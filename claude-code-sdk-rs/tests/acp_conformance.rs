@@ -2482,3 +2482,42 @@ async fn an_abandoned_send_keeps_the_slot_until_the_turn_ends() {
     assert!(freed, "the slot must be released by the turn's terminal");
     let _ = session.close().await;
 }
+
+/// HOOKS-PARITE: a cancel never precedes the prompt it cancels. The interrupt is issued
+/// after the fake saw the prompt on the wire: the record must show the prompt first, the
+/// cancel second (or no cancel at all).
+#[tokio::test]
+async fn a_cancel_never_precedes_the_prompt_it_cancels() {
+    let staging = Staging::new();
+    let session = staging
+        .learned_provider()
+        .await
+        .open(staging.spec("interruption_en_flux"))
+        .await
+        .expect("the session opens");
+    let sending = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if !staging.requests("session/prompt").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    session.interrupt(InterruptScope::Turn).await.expect("interrupt");
+    let _ = tokio::time::timeout(Duration::from_secs(5), sending).await;
+
+    let order: Vec<String> = staging
+        .recorded()
+        .into_iter()
+        .filter(|entry| entry["kind"] == "in")
+        .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
+        .collect();
+    let prompt = order.iter().position(|method| method == "session/prompt");
+    let cancel = order.iter().position(|method| method == "session/cancel");
+    if let (Some(prompt), Some(cancel)) = (prompt, cancel) {
+        assert!(prompt < cancel, "cancel before the prompt: {order:?}");
+    }
+    let _ = session.close().await;
+}

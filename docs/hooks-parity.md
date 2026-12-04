@@ -73,12 +73,22 @@ dès qu'un point est servi (voir §5, dépendance de pin).
   une demande de permission ⇒ `notification` appelée **une** fois, sans que le tour l'attende ;
   un prompt bloqué qui porte aussi un `system_message` garde l'ordre (`hook_system_message` puis
   `prompt_blocked` puis `done`) sur **le flux réservé**, et le créneau reste utilisable ensuite.
-- **Frontières de tour** : un `interrupt` pendant `user_prompt_submit` termine le tour **sans aucun
-  RPC** (`turn/start` / `session/prompt` / `session/cancel`) et le créneau est rendu ; un `send_turn`
-  **abandonné après l'écriture** ne libère pas le créneau — un second `send_turn` reste
-  `TurnInProgress` jusqu'au terminal du tour réel (le dispatch appartient à une tâche non
-  abandonnable, pas au future de l'appelant). Les contextes de `session_start` et du prompt sont
-  **clonés** et consommés seulement à l'écriture, donc un tour abandonné avant l'envoi les garde.
+- **Frontières de tour**, sérialisées par un tri-état `Dispatch` (`Idle` / `Writing` / `Written`) :
+  un `interrupt` pendant `user_prompt_submit` termine le tour **sans aucun RPC** et rend le créneau ;
+  pendant `Writing`, l'annulation est **différée à l'écriture** (le propriétaire du dispatch envoie
+  `turn/interrupt` / `session/cancel` **après** le tour) — le test d'ordre vérifie dans
+  l'enregistrement du faux que `turn/start` (ou `session/prompt`) précède toujours l'annulation,
+  jamais l'inverse. Un `send_turn` **abandonné** ne libère pas le créneau : ni après l'écriture, ni
+  pendant une réponse `turn/start` **différée** (le faux annonce `turn/started`, retient sa réponse
+  sur un fichier-sentinelle) — un second `send_turn` reste `TurnInProgress` et n'ouvre pas un second
+  tour ; seul le terminal du tour réel libère. Une issue **indéterminée** du dispatch (timeout,
+  lecteur mort, écriture partielle) **ferme la session** avec `provider_notice
+  { dispatch_outcome_unknown }` au lieu de réadmettre un tour sur un créneau inconnu ; un refus
+  prouvé (erreur JSON-RPC) ou une requête jamais écrite libère le créneau.
+- **Contextes** : `session_start` / prompt système / contexte de prompt sont **clonés** à la
+  décision et consommés **exactement une fois par tour, à l'écriture**, indépendamment de qui a
+  appris l'id (le test où le faux annonce `turn/started` **avant** de répondre, et où le tour se
+  termine avant la réponse, vérifie que l'entrée du tour suivant ne porte plus `START-CTX`).
 
 ## 4. Ce qui n'est pas prouvé, et les limites restantes
 

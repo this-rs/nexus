@@ -96,7 +96,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, HookPoint, HookPointLimit, HookPoints, HookSupport, ImageSupportSource, McpServerSpec,
+    CostBasis, HookPoint, HookPointLimit, HookPoints, ImageSupportSource, McpServerSpec,
     McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth, ProviderKind,
     ResumeToken, SessionSpec, SystemPromptMode, hooks_not_supported_data, redact,
 };
@@ -1051,6 +1051,7 @@ impl AgentProvider for AcpProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::HookSupport;
 
     /// HOOKS-PARITE: the notice names, per point, what the adapter does **not**
     /// serve — and lists the lifecycle points it does serve (the boundaries it

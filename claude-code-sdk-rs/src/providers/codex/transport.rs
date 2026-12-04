@@ -80,6 +80,19 @@ pub struct Launch {
 type Waiting = oneshot::Sender<Result<Value, RpcError>>;
 
 /// A running `codex app-server`.
+/// How a request ended, when the difference matters (see
+/// [`Process::request_classified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// The request never left this process.
+    NotWritten,
+    /// The server answered with an error: it never ran the call.
+    Refused,
+    /// The outcome is unknown: a timeout, a dead reader, a partial write. The call may
+    /// be running.
+    Indeterminate,
+}
+
 pub struct Process {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<i64, Waiting>>,
@@ -237,6 +250,63 @@ impl Process {
                 Err(ProviderError::Timeout {
                     after_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
                 })
+            },
+        }
+    }
+
+    /// Sends a request whose failure needs to be classified: an error that proves the
+    /// request never left (`NotWritten`), one that proves the server refused it
+    /// (`Refused`), and one that leaves the outcome unknown (`Indeterminate`: a timeout,
+    /// a dead reader — the request may have been executed).
+    ///
+    /// A caller that reserves a turn must not free it on an `Indeterminate` failure: the
+    /// server may be running the very call whose answer was lost.
+    pub async fn request_classified(
+        &self,
+        method: &str,
+        params: Value,
+        within: Duration,
+    ) -> Result<Value, (ProviderError, RequestFailure)> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, sender);
+        if let Err(error) = self.write(&wire::request_line(id, method, params)).await {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            // A partial write is not distinguishable from a complete one here: the bytes
+            // may have reached the server before the error.
+            return Err((error, RequestFailure::Indeterminate));
+        }
+        match tokio::time::timeout(within, receiver).await {
+            Ok(Ok(Ok(result))) => Ok(result),
+            // The server answered with an error: it processed the request, so no call
+            // exists behind it.
+            Ok(Ok(Err(RpcError { code, message }))) => Err((
+                if code == -32001 {
+                    ProviderError::Overloaded
+                } else {
+                    ProviderError::protocol(format!("`{method}` refused ({code}): {message}"))
+                },
+                RequestFailure::Refused,
+            )),
+            // The reader dropped the sender: the process died, possibly after running it.
+            Ok(Err(_)) => Err((self.died_error(), RequestFailure::Indeterminate)),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+                Err((
+                    ProviderError::Timeout {
+                        after_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    RequestFailure::Indeterminate,
+                ))
             },
         }
     }

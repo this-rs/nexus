@@ -122,6 +122,19 @@ struct PendingAsk {
     scopes: Vec<PermissionScope>,
 }
 
+/// How far the turn went on the wire. The cancel path reads it so that a
+/// `turn/interrupt` can never precede the `turn/start` it is meant to cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    /// Nothing was written.
+    Idle,
+    /// `turn/start` is in flight: its owner issues any pending interrupt once the turn
+    /// id is known.
+    Writing,
+    /// The server accepted the turn.
+    Written,
+}
+
 pub(crate) struct State {
     closed: bool,
     dead: Option<ProviderError>,
@@ -130,8 +143,8 @@ pub(crate) struct State {
     turn_seq: u64,
     /// A `turn/start` may have been written: from that moment the turn exists server-side
     /// even if the `send_turn` future is gone, so the slot can only be released by a
-    /// refusal or the turn's own terminal.
-    dispatched: bool,
+    /// proven refusal or the turn's own terminal.
+    dispatch: Dispatch,
     stop: Option<StopCause>,
     /// What `session_start` added for the model, delivered with the first turn.
     session_context: Option<String>,
@@ -172,7 +185,7 @@ impl State {
         if terminal {
             self.turn = None;
             self.turn_id = None;
-            self.dispatched = false;
+            self.dispatch = Dispatch::Idle;
             self.stop = None;
             self.pending.clear();
         }
@@ -240,7 +253,7 @@ impl Core {
             turn: None,
             turn_id: None,
             turn_seq: 0,
-            dispatched: false,
+            dispatch: Dispatch::Idle,
             stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
@@ -338,7 +351,7 @@ impl Core {
     /// (Claude Code's `Notification`, type `permission_prompt`). Its answer is not
     /// read and the turn does not wait for it.
     fn notify_permission_prompt(&self, tool: &str) {
-        let Some(hooks) = Arc::clone(&self.hooks) else {
+        let Some(hooks) = self.hooks.clone() else {
             return;
         };
         let info = NotificationInfo::permission_prompt(tool);
@@ -346,6 +359,33 @@ impl Core {
         tokio::spawn(async move {
             let _ = tokio::time::timeout(timeout, hooks.notification(&info)).await;
         });
+    }
+
+    /// A dispatch whose outcome the protocol cannot tell (a timeout, a dead reader, a
+    /// partial write): the turn may exist on the server. The session is CLOSED with a
+    /// diagnostic rather than admitting another turn on a slot nobody can account for.
+    async fn close_indeterminate(&self, method: &str, detail: &str) {
+        {
+            let mut state = self.lock();
+            // The diagnostic goes out BEFORE `closed` stops non-terminal events.
+            state.push_out_of_band(AgentEvent::ProviderNotice {
+                kind: "dispatch_outcome_unknown".to_owned(),
+                data: json!({
+                    "provider": "codex",
+                    "method": method,
+                    "detail": detail,
+                    "note": "the session is closed: a turn may exist on the provider",
+                }),
+            });
+            state.closed = true;
+            state.turn = None;
+            state.turn_id = None;
+            state.dispatch = Dispatch::Idle;
+            state.stop = None;
+            state.pending.clear();
+        }
+        self.wake.notify_waiters();
+        let _ = self.process.shutdown().await;
     }
 
     /// The turn an `interrupt` that arrived before the dispatch ends: nothing left the
@@ -654,7 +694,7 @@ impl Core {
         // exist, and waiting five seconds for one would only delay the answer.
         {
             let state = self.lock();
-            if state.turn_id.is_none() && !state.dispatched {
+            if state.dispatch != Dispatch::Written {
                 return Ok(());
             }
         }
@@ -854,17 +894,50 @@ impl AgentSession for CodexSession {
                 tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
             ));
         }
-        // An `interrupt` that arrived while the hook ran: nothing has been dispatched, so
-        // there is nothing to cancel server-side. The turn ends here, interrupted, on the
-        // stream it reserved.
-        let stop = {
-            let state = self.core.lock();
-            if state.turn_seq != seq || state.turn.is_none() {
+        // ONE serialized decision, under a single lock: the stop and the close, the image
+        // gate, the wire snapshot, and the "turn/start may be written" mark. An
+        // `interrupt()` racing this block takes the lock either before it (its `stop` is
+        // read here, so nothing is written) or after it (it sees `Writing`, and the
+        // dispatch owner issues the interrupt once the turn id is known) — so a
+        // `turn/interrupt` can never precede the `turn/start` it cancels.
+        let (stopped, params) = {
+            let mut state = self.core.lock();
+            if state.closed || state.turn_seq != seq || state.turn.is_none() {
                 return Err(ProviderError::Closed);
             }
-            state.stop
+            if state.stop.is_some() {
+                (true, None)
+            } else {
+                // The model may have moved while the hook ran (`set_model`): the image gate
+                // is decided HERE, at the same atomic boundary as the snapshot.
+                if input.has_images()
+                    && !state
+                        .model
+                        .as_deref()
+                        .and_then(|model| self.core.image_models.get(model))
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return Err(ProviderError::unsupported("images"));
+                }
+                let mut params = self.core.turn_params(&state, &input);
+                // `session_start`'s context opens the first user message, and
+                // `user_prompt_submit`'s follows the prompt, as the native harness does.
+                // Both are CLONED here: they are consumed only once a turn is dispatched,
+                // so a turn abandoned before that keeps them for the next one.
+                if let Some(text) = state.session_context.clone() {
+                    params.input.insert(0, UserInput::Text { text });
+                }
+                if let Some(text) = submitted.context_text() {
+                    params.input.push(UserInput::Text {
+                        text: text.to_owned(),
+                    });
+                }
+                state.dispatch = Dispatch::Writing;
+                (false, Some(params))
+            }
         };
-        if let Some(cause) = stop {
+        if stopped {
             let model = {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
@@ -874,92 +947,101 @@ impl AgentSession for CodexSession {
                 state.model.clone()
             };
             slot.disarm();
-            self.core.stopped_turn(&sink, cause, model);
+            self.core
+                .stopped_turn(&sink, StopCause::Interrupted, model);
             drop(sink);
             return Ok(Box::pin(
                 tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
             ));
         }
-        let params = {
-            let mut state = self.core.lock();
-            if state.turn_seq != seq || state.turn.is_none() {
-                return Err(ProviderError::Closed);
-            }
-            // The model may have moved while the hook ran (`set_model`): the image gate is
-            // decided HERE, at the same atomic boundary as the wire snapshot, never before
-            // the hook — an image a text-only model cannot read must not reach the wire.
-            if input.has_images()
-                && !state
-                    .model
-                    .as_deref()
-                    .and_then(|model| self.core.image_models.get(model))
-                    .copied()
-                    .unwrap_or(false)
-            {
-                return Err(ProviderError::unsupported("images"));
-            }
-            let mut params = self.core.turn_params(&state, &input);
-            // `session_start`'s context opens the first user message, and
-            // `user_prompt_submit`'s follows the prompt, as the native harness does.
-            // Both are CLONED here: they are consumed only once a turn is dispatched, so
-            // a turn abandoned before that keeps them for the next one.
-            if let Some(text) = state.session_context.clone() {
-                params.input.insert(0, UserInput::Text { text });
-            }
-            if let Some(text) = submitted.context_text() {
-                params.input.push(UserInput::Text {
-                    text: text.to_owned(),
-                });
-            }
-            params
+        let params = match params {
+            Some(params) => params,
+            None => return Err(ProviderError::protocol("turn parameters")),
         };
         let params = match serde_json::to_value(params) {
             Ok(params) => params,
-            // Nothing was written: the reservation is released by `slot` on return.
-            Err(_) => return Err(ProviderError::protocol("turn parameters")),
+            // Nothing was written: the reservation is released by `slot` on return, and
+            // the `Writing` mark goes back to `Idle`.
+            Err(_) => {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.dispatch = Dispatch::Idle;
+                }
+                return Err(ProviderError::protocol("turn parameters"));
+            },
         };
         // From here on the request may be WRITTEN: the dispatch is handed to an owner a
-        // dropped `send_turn` cannot abandon (a turn may exist server-side, and its events
-        // would otherwise mix with a second turn admitted on a freed slot). The slot is
-        // released by that owner on a refusal, and by the turn's own terminal otherwise.
+        // dropped `send_turn` cannot abandon. The slot is released by that owner on a
+        // PROVEN refusal, closed on an unknown outcome, and otherwise left to the turn's
+        // own terminal.
         slot.disarm();
-        {
-            let mut state = self.core.lock();
-            state.dispatched = true;
-        }
         let (answered, answer) = tokio::sync::oneshot::channel();
         {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
-                let started = core
+                let outcome = core
                     .process
-                    .request("turn/start", params, REQUEST_TIMEOUT)
+                    .request_classified("turn/start", params, REQUEST_TIMEOUT)
                     .await;
-                let turn_id = match started.and_then(|result| {
-                    serde_json::from_value::<TurnStartResult>(result)
-                        .map_err(|_| ProviderError::protocol("malformed `turn/start` result"))
-                }) {
-                    Ok(result) => result.turn.id,
-                    Err(error) => {
-                        // The turn never existed: release the slot this task owns.
+                let turn_id = match outcome {
+                    Ok(result) => match serde_json::from_value::<TurnStartResult>(result) {
+                        Ok(result) => result.turn.id,
+                        // The server answered, we cannot read the id: the turn may exist.
+                        Err(_) => {
+                            core.close_indeterminate("turn/start", "malformed result")
+                                .await;
+                            let _ = answered.send(Err(ProviderError::protocol(
+                                "malformed `turn/start` result",
+                            )));
+                            return;
+                        },
+                    },
+                    // A proven refusal (a JSON-RPC error) or a request that never left: no
+                    // turn exists, so the slot is ours to release.
+                    Err((error, super::transport::RequestFailure::Refused))
+                    | Err((error, super::transport::RequestFailure::NotWritten)) => {
                         let mut state = core.lock();
                         if state.turn_seq == seq {
                             state.turn = None;
                             state.turn_id = None;
-                            state.dispatched = false;
+                            state.dispatch = Dispatch::Idle;
                         }
                         let _ = answered.send(Err(error));
                         return;
                     },
+                    // A timeout, a dead reader or a partial write: the server may be
+                    // running the turn whose answer was lost. Closing the session is the
+                    // only safe answer — admitting another turn on this slot would mix two
+                    // turns nobody can account for.
+                    Err((error, super::transport::RequestFailure::Indeterminate)) => {
+                        core.close_indeterminate("turn/start", &error.to_string())
+                            .await;
+                        let _ = answered.send(Err(error));
+                        return;
+                    },
                 };
-                {
+                let stop = {
                     let mut state = core.lock();
-                    if state.turn_seq == seq && state.turn.is_some() && state.turn_id.is_none() {
-                        state.turn_id = Some(turn_id);
-                        // The first turn has now received what `session_start` held.
+                    if state.turn_seq == seq {
+                        // The turn ran (or runs): its input carried the context, so it is
+                        // consumed exactly once per turn, whatever told us the id — the
+                        // pump's `turn/started` may have set it, and the turn may even have
+                        // completed before this answer.
                         state.session_context = None;
-                        core.turn_known.notify_waiters();
+                        if state.turn.is_some() {
+                            if state.turn_id.is_none() {
+                                state.turn_id = Some(turn_id);
+                            }
+                            state.dispatch = Dispatch::Written;
+                        }
                     }
+                    state.stop
+                };
+                core.turn_known.notify_waiters();
+                // An interrupt that arrived while the request was in flight: the turn now
+                // exists, so this is where it is cancelled.
+                if stop.is_some() {
+                    let _ = core.request_interrupt().await;
                 }
                 if let Some(after_ms) = core.turn_timeout_ms {
                     let core = Arc::clone(&core);
@@ -1036,18 +1118,26 @@ impl AgentSession for CodexSession {
         if self.core.is_closed() {
             return Err(ProviderError::Closed);
         }
-        let running = {
+        let (running, dispatch) = {
             let mut state = self.core.lock();
             let running = state.turn.is_some();
             if running {
                 state.stop.get_or_insert(StopCause::Interrupted);
             }
-            running
+            (running, state.dispatch)
         };
         if !running {
             return Ok(InterruptOutcome::default());
         }
-        self.core.request_interrupt().await?;
+        match dispatch {
+            // Nothing written yet: `send_turn` sees `stop` at its own final check and
+            // ends the turn locally — no turn id exists to interrupt.
+            Dispatch::Idle => {},
+            // `turn/start` is in flight: the dispatch owner issues the interrupt once it
+            // knows the turn id, so a cancel can never precede the turn.
+            Dispatch::Writing => {},
+            Dispatch::Written => self.core.request_interrupt().await?,
+        }
         // `turn_only` and `turn_and_tools` stop the same things here: Codex has one
         // interruption, and no tool of its own to cut.
         Ok(InterruptOutcome {

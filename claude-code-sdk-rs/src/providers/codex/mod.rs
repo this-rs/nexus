@@ -128,7 +128,7 @@ use crate::agent::{
     CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, HookPoint,
     HookPointLimit, HookPoints, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo,
     PermissionScope, ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel,
-    SessionSpec, SubagentSupport, SystemPromptMode, HookSupport, hooks_not_supported_data, redact,
+    SessionSpec, SubagentSupport, SystemPromptMode, hooks_not_supported_data, redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -1378,6 +1378,7 @@ fn merge_catalog(default_model: Option<&str>, models: &[String], live: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::HookSupport;
 
     /// HOOKS-PARITE: the notice names, per point, what the adapter does **not**
     /// serve — and lists the lifecycle points it does serve (the boundaries it
