@@ -48,14 +48,20 @@ use super::wire::{
     PromptParams, SessionNotification, SetModeParams,
 };
 use crate::agent::{
-    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, InputBlock,
-    InterruptOutcome, InterruptScope, PermissionDecision, PermissionScope, PolicyDecision,
-    PolicyMode, ProcessDiagnostic, ProviderError, ProviderKind, QuestionAnswer, ResumeToken,
-    SessionLimits, StopReason, ToolPolicy, TurnInput,
+    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, HookReply,
+    InputBlock, InterruptOutcome, InterruptScope, NotificationInfo, PermissionDecision,
+    PermissionScope, PolicyDecision, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError,
+    ProviderKind, QuestionAnswer, ResumeToken, SessionHooks, SessionLimits, StopReason, ToolPolicy,
+    TurnInput, prompt_blocked_text,
 };
 
 /// Capacity of the out-of-band buffer.
 pub(crate) const OUT_OF_BAND_CAPACITY: usize = 1024;
+
+/// Longest a hook may take before it is skipped (`hook_timeout`) — the native
+/// harness's `NativeConfig::hook_timeout` default: a hook advises, it never holds
+/// the session.
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long `session/set_mode` may take to be answered.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,6 +110,10 @@ pub(crate) struct State {
     /// session was resumed (the agent has that first turn in its history already,
     /// a notice announced it: resend would duplicate the prompt mid-conversation).
     pending_system_prompt: Option<String>,
+    /// What `session_start` added for the model, delivered as a leading text block
+    /// of the first `session/prompt`; taken on that first turn, like the system
+    /// prompt.
+    pending_session_context: Option<String>,
 }
 
 impl State {
@@ -148,6 +158,10 @@ pub(crate) struct Core {
     session_id: String,
     turn_timeout_ms: Option<u64>,
     ceiling: Option<ToolPolicy>,
+    /// The host's hooks at the boundaries this adapter composes itself
+    /// (`session_start`, `user_prompt_submit`, `notification`).
+    hooks: Option<Arc<dyn SessionHooks>>,
+    hook_timeout: Duration,
     shared: Arc<Shared>,
     state: Mutex<State>,
     wake: Notify,
@@ -175,6 +189,10 @@ pub(crate) struct CoreParts {
     /// has no system prompt; the agent received it in the first turn of the
     /// original session, which `session/load` replays).
     pub(crate) pending_system_prompt: Option<String>,
+    /// The host's hooks, kept only when this provider serves at least one point.
+    pub(crate) hooks: Option<Arc<dyn SessionHooks>>,
+    /// What `session_start` added for the model, delivered with the first turn.
+    pub(crate) pending_session_context: Option<String>,
 }
 
 impl Core {
@@ -208,6 +226,7 @@ impl Core {
             noticed: HashSet::new(),
             map,
             pending_system_prompt: parts.pending_system_prompt,
+            pending_session_context: parts.pending_session_context,
         };
         for event in parts.initial_events {
             state.push_out_of_band(event);
@@ -218,6 +237,8 @@ impl Core {
             session_id: parts.session_id,
             turn_timeout_ms: parts.limits.turn_timeout_ms,
             ceiling: parts.ceiling,
+            hooks: parts.hooks,
+            hook_timeout: HOOK_TIMEOUT,
             shared: parts.shared,
             state: Mutex::new(state),
             wake: Notify::new(),
@@ -251,6 +272,84 @@ impl Core {
 
     fn is_closed(&self) -> bool {
         self.lock().closed
+    }
+
+    /// Asks the host's `user_prompt_submit` about the input of the turn (Claude
+    /// Code's `UserPromptSubmit`, contract v7), before `session/prompt` leaves. A
+    /// hook that does not answer in time is skipped (`hook_timeout`) and the turn
+    /// goes on: a hook advises, it never holds the session.
+    async fn user_prompt_submit(&self, prompt: &str) -> HookReply {
+        let Some(hooks) = &self.hooks else {
+            return HookReply::none();
+        };
+        let info = PromptInfo::new(prompt);
+        match tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)).await {
+            Ok(reply) => {
+                self.hook_system_message("user_prompt_submit", &reply);
+                reply
+            },
+            Err(_) => {
+                self.notice(
+                    "hook_timeout",
+                    json!({ "provider": "acp", "hook": "user_prompt_submit" }),
+                );
+                HookReply::none()
+            },
+        }
+    }
+
+    /// Shows a hook's `system_message` to the user (Claude Code: "<Event> says: …").
+    fn hook_system_message(&self, hook: &str, reply: &HookReply) {
+        if let Some(message) = reply.system_text() {
+            self.notice(
+                "hook_system_message",
+                json!({ "provider": "acp", "hook": hook, "message": message }),
+            );
+        }
+    }
+
+    /// Tells the host, without waiting for it, that a call waits for a person
+    /// (Claude Code's `Notification`, type `permission_prompt`). Its answer is not
+    /// read and the turn does not wait for it.
+    fn notify_permission_prompt(&self, tool: &str) {
+        let Some(hooks) = Arc::clone(&self.hooks) else {
+            return;
+        };
+        let info = NotificationInfo::permission_prompt(tool);
+        let timeout = self.hook_timeout;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(timeout, hooks.notification(&info)).await;
+        });
+    }
+
+    /// The turn a blocked `user_prompt_submit` ends: no `session/prompt` leaves, the
+    /// reason is said, and the reservation closes with `done { num_turns: 0 }` carrying
+    /// the CLI's exact text.
+    ///
+    /// The events go to the stream `send_turn` already reserved, not to a new one: a
+    /// `system_message` the hook emitted before blocking must keep its place (notice,
+    /// then `prompt_blocked`, then `done`). No lock is taken here.
+    fn blocked_turn(&self, sink: &mpsc::UnboundedSender<AgentEvent>, prompt: &str, reason: &str) {
+        let _ = sink.send(AgentEvent::ProviderNotice {
+            kind: "prompt_blocked".to_owned(),
+            data: json!({ "provider": "acp", "hook": "user_prompt_submit", "reason": reason }),
+        });
+        let _ = sink.send(AgentEvent::Done {
+            stop_reason: StopReason::Completed,
+            subtype: None,
+            is_error: false,
+            result_text: Some(prompt_blocked_text(reason, prompt)),
+            usage: crate::agent::Usage::default(),
+            cost: crate::agent::Cost::default(),
+            duration_ms: 0,
+            duration_api_ms: None,
+            num_turns: 0,
+            // The turn never reached the agent: no model answered it.
+            model: None,
+            provider_session_id: Some(self.session_id.clone()),
+            structured_output: None,
+            error: None,
+        });
     }
 
     fn notice(&self, kind: &str, data: Value) {
@@ -384,6 +483,9 @@ impl Core {
     /// Registers the request, then emits its events (the request is answerable as
     /// soon as the consumer sees the `permission_ask`).
     fn raise(&self, rpc_id: Value, ask: Ask) {
+        // A call now waits for a person: Claude Code's `Notification`
+        // (`permission_prompt`, contract v7), told once, without waiting for it.
+        self.notify_permission_prompt(&ask.tool);
         let request_id = format!("acp-ask-{}", self.ask_seq.fetch_add(1, Ordering::SeqCst));
         self.lock().pending.insert(
             request_id.clone(),
@@ -509,6 +611,47 @@ async fn pump(core: Arc<Core>, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
     }
 }
 
+/// The turn slot `send_turn` takes before it awaits a hook.
+///
+/// A `send_turn` future can be dropped while it waits (`interrupt`, a cancelled turn,
+/// a dropped stream). Without this guard the reservation would stay in `State::turn`
+/// for the life of the session and every later `send_turn` would answer
+/// `TurnInProgress`. Disarmed once the turn is real (`session/prompt` sent): from then
+/// on the turn's own terminal event releases the slot.
+struct TurnSlot {
+    core: Arc<Core>,
+    seq: u64,
+    armed: bool,
+}
+
+impl TurnSlot {
+    fn take(core: Arc<Core>, seq: u64) -> Self {
+        Self {
+            core,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.core.lock();
+        // A newer turn owns the slot: never clear someone else's.
+        if state.turn_seq == self.seq {
+            state.turn = None;
+            state.prompt_id = None;
+        }
+    }
+}
+
 /// A live ACP session.
 pub struct AcpSession {
     core: Arc<Core>,
@@ -564,37 +707,13 @@ impl AgentSession for AcpSession {
         if input.joined_text().trim().is_empty() && !input.has_images() {
             return Err(ProviderError::invalid("a turn needs some text"));
         }
-        // The session's `SystemPromptSpec`, if any, is delivered as a leading
-        // `text` block of the FIRST `session/prompt` — ACP has no system role —
-        // and consumed there: subsequent turns and resumed sessions do not
-        // carry it (it would duplicate mid-conversation; the agent kept the
-        // first turn in its history).
-        let system_prompt = {
-            let mut state = self.core.lock();
-            state.pending_system_prompt.take()
-        };
-        let mut blocks =
-            Vec::with_capacity(input.blocks.len() + usize::from(system_prompt.is_some()));
-        if let Some(text) = system_prompt {
-            blocks.push(PromptBlock::Text { text });
-        }
-        blocks.extend(input.blocks.into_iter().filter_map(|block| match block {
-            InputBlock::Text { text } if text.is_empty() => None,
-            InputBlock::Text { text } => Some(PromptBlock::Text { text }),
-            InputBlock::Image {
-                media_type,
-                data_base64,
-            } => Some(PromptBlock::Image {
-                mime_type: media_type,
-                data: data_base64,
-            }),
-        }));
-        let params = serde_json::to_value(PromptParams {
-            session_id: self.core.session_id.clone(),
-            prompt: blocks,
-        })
-        .map_err(|_| ProviderError::protocol("prompt parameters"))?;
+        let prompt = input.joined_text();
+        // The turn slot is taken BEFORE the hook runs, so a second concurrent
+        // `send_turn` is refused here instead of asking the hook twice.
         let (sender, receiver) = mpsc::unbounded_channel();
+        // The blocked path answers on the SAME stream: a `system_message` the hook
+        // emits before blocking must not be thrown away with a dropped receiver.
+        let sink = sender.clone();
         let id = self.core.process.next_id();
         let seq = {
             let mut state = self.core.lock();
@@ -612,20 +731,96 @@ impl AgentSession for AcpSession {
             state.map.begin_turn();
             state.turn_seq
         };
+        // Releases the reservation if this future is dropped mid-hook (interrupt,
+        // cancelled turn, dropped stream).
+        let mut slot = TurnSlot::take(Arc::clone(&self.core), seq);
+        // Claude Code's `UserPromptSubmit` (contract v7): asked before `session/prompt`
+        // leaves. A blocked prompt never sends the request.
+        let submitted = self.core.user_prompt_submit(&prompt).await;
+        if let Some(reason) = submitted.block_reason() {
+            // The guard is gone before anything else touches the state; the events go
+            // to the stream already reserved, so the hook's own `system_message` keeps
+            // its place ahead of `prompt_blocked`.
+            {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.turn = None;
+                    state.prompt_id = None;
+                }
+            }
+            slot.disarm();
+            self.core.blocked_turn(&sink, &prompt, reason);
+            drop(sink);
+            return Ok(Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+            ));
+        }
+        // The hook ran while the session could be closed or interrupted: the
+        // reservation must still be ours before anything is consumed or sent.
+        {
+            let state = self.core.lock();
+            if state.closed || state.turn_seq != seq || state.turn.is_none() {
+                return Err(ProviderError::Closed);
+            }
+        }
+        // The session's `SystemPromptSpec`, if any, is delivered as a leading
+        // `text` block of the FIRST `session/prompt` — ACP has no system role —
+        // and consumed there: subsequent turns and resumed sessions do not
+        // carry it (it would duplicate mid-conversation; the agent kept the
+        // first turn in its history). `session_start`'s context takes the same
+        // place, once. Both are taken only once the turn is known to proceed.
+        let (system_prompt, session_context) = {
+            let mut state = self.core.lock();
+            (
+                state.pending_system_prompt.take(),
+                state.pending_session_context.take(),
+            )
+        };
+        let before = usize::from(system_prompt.is_some()) + usize::from(session_context.is_some());
+        let after = usize::from(submitted.context_text().is_some());
+        let mut blocks = Vec::with_capacity(input.blocks.len() + before + after);
+        if let Some(text) = session_context {
+            blocks.push(PromptBlock::Text { text });
+        }
+        if let Some(text) = system_prompt {
+            blocks.push(PromptBlock::Text { text });
+        }
+        blocks.extend(input.blocks.into_iter().filter_map(|block| match block {
+            InputBlock::Text { text } if text.is_empty() => None,
+            InputBlock::Text { text } => Some(PromptBlock::Text { text }),
+            InputBlock::Image {
+                media_type,
+                data_base64,
+            } => Some(PromptBlock::Image {
+                mime_type: media_type,
+                data: data_base64,
+            }),
+        }));
+        if let Some(text) = submitted.context_text() {
+            blocks.push(PromptBlock::Text {
+                text: text.to_owned(),
+            });
+        }
+        let params = match serde_json::to_value(PromptParams {
+            session_id: self.core.session_id.clone(),
+            prompt: blocks,
+        }) {
+            Ok(params) => params,
+            // The reservation is released by `slot` when this function returns.
+            Err(_) => return Err(ProviderError::protocol("prompt parameters")),
+        };
         if let Err(error) = self
             .core
             .process
             .send_ordered(id, "session/prompt", params)
             .await
         {
-            // No stream was handed out: the refusal is the answer of `send_turn`.
-            let mut state = self.core.lock();
-            if state.turn_seq == seq {
-                state.turn = None;
-                state.prompt_id = None;
-            }
+            // No stream was handed out: the refusal is the answer of `send_turn`, and
+            // the reservation is released by `slot`.
             return Err(error);
         }
+        // The turn is real from here on: its own terminal event clears the slot.
+        slot.disarm();
         if let Some(after_ms) = self.core.turn_timeout_ms {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {

@@ -43,7 +43,7 @@
 //! | `tools` | yes (the agent's own) |
 //! | `per_session_mcp` | `AcpConfig::per_session_mcp` (default yes) unless the agent refused them once: `mcpServers` of `session/new` / `session/load`; an HTTP / SSE server needs `mcpCapabilities.http` / `.sse` (else `Unsupported { mcp_http / mcp_sse }`). A refusal (`openclaw acp`) is retried once without the servers, announced by `provider_notice { mcp_servers_refused }`, and learned. A session's own `per_session_mcp` is what ITS handshake did (servers kept or dropped), never flipped by a concurrent refusal |
 //! | `interactive_permissions` | yes; scopes `once`, `always`; a request offers those it has an `allow_once` / `allow_always` option for |
-//! | `hooks`, `subagents`, `compaction_signal`, `background_tasks`, `tool_cancel`, `native_question` | none: ACP carries none of them |
+//! | `hooks`, `subagents`, `compaction_signal`, `background_tasks`, `tool_cancel`, `native_question` | none: ACP carries none of them. For `hooks`, the residual limit of each point is named (`HOOK_POINT_LIMITS`, `docs/hooks-parity.md`): `tool_call` announces a call before it runs but answers nothing, and `session/request_permission` is a permission, not a hook |
 //! | `sandbox` | `none`: information for the user, not a gate: `trust` opens, and is applied live when the agent publishes a matching mode |
 //! | `secret_isolation` | yes: allowlisted environment, no secret on argv (an argument that looks like one is refused), MCP credentials only in the `session/new` JSON on the pipe |
 //! | `context_window` | `AcpConfig::context_window` (`configured`), else `None`: never implicit |
@@ -96,9 +96,9 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope,
-    ProviderError, ProviderHealth, ProviderKind, ResumeToken, SessionSpec, SystemPromptMode,
-    redact,
+    CostBasis, HookPoint, HookPointLimit, HookPoints, HookSupport, ImageSupportSource, McpServerSpec,
+    McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth, ProviderKind,
+    ResumeToken, SessionSpec, SystemPromptMode, hooks_not_supported_data, redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -109,6 +109,28 @@ pub mod transport;
 pub mod wire;
 
 pub use session::AcpSession;
+
+/// The points of `SessionHooks` ACP cannot serve, and why
+/// (`docs/hooks-parity.md`).
+///
+/// **Not served**: the tool/compaction loop. `session/update: tool_call` announces a
+/// call (status `pending`, before it runs) and `tool_call_update` closes it, and
+/// neither is answered: they can be observed, never blocked, never replaced, and
+/// nothing can be injected before them. The one pre-execution gate is
+/// `session/request_permission` — a **permission** the agent asks for the tools that
+/// ask (allow/reject options only, decided by the session's policy), never the host's
+/// hook table. ACP carries no compaction and no stop hook.
+///
+/// **Served** (the boundaries this adapter composes itself, `Capabilities::hook_points`):
+/// `session_start` once at open, `user_prompt_submit` before `session/prompt`, and
+/// `notification` when a call waits for a person.
+pub const HOOK_POINT_LIMITS: [(HookPoint, HookPointLimit); 5] = [
+    (HookPoint::BeforeTool, HookPointLimit::AnnouncementOnly),
+    (HookPoint::AfterTool, HookPointLimit::NoMidTurnInjection),
+    (HookPoint::BeforeCompaction, HookPointLimit::NotCarried),
+    (HookPoint::BeforeStop, HookPointLimit::NotCarried),
+    (HookPoint::BeforeSubagentStop, HookPointLimit::NotCarried),
+];
 
 use session::Shared;
 use transport::{Inbound, Launch, Process};
@@ -486,6 +508,21 @@ impl AcpProvider {
                     .model
                     .clone()
                     .or_else(|| self.config.default_model.clone());
+                // The frozen snapshot comes first: the hook notice below reads which
+                // points this provider serves, so it cannot be built before it.
+                let mut capabilities = self.capabilities(model.as_deref());
+                // Freeze THIS connection's negotiation, not a concurrent open's reply.
+                capabilities.images = init.agent_capabilities.prompt_capabilities.image;
+                capabilities.images_source = ImageSupportSource::Reported;
+                // Per session, not per instance: a concurrent opening refused by the agent
+                // teaches the provider (`mcp_refused`) while this one already has its
+                // servers. What THIS handshake did decides: servers given and kept → yes,
+                // dropped → no; no server given → what the instance knows.
+                capabilities.per_session_mcp = session_carries_mcp(
+                    !spec.mcp_servers.is_empty(),
+                    handshake.mcp_dropped,
+                    capabilities.per_session_mcp,
+                );
                 let mut initial_events = Vec::new();
                 // The session's `SystemPromptSpec` is delivered as a leading
                 // text block of the FIRST `session/prompt` (ACP has no system
@@ -518,8 +555,44 @@ impl AcpProvider {
                 if spec.hooks.is_some() {
                     initial_events.push(AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),
-                        data: json!({ "provider": "acp" }),
+                        data: hooks_not_supported_data("acp", &capabilities, &HOOK_POINT_LIMITS),
                     });
+                }
+                // The hooks object is kept only if this provider serves one of its
+                // points here: a table nobody calls would be dead weight.
+                let hooks = spec.hooks.clone().filter(|_| {
+                    HookPoint::ALL
+                        .iter()
+                        .any(|point| capabilities.serves_hook(*point))
+                });
+                // Claude Code's `SessionStart` (contract v7), once, before the first
+                // turn: what it adds for the model opens the first `session/prompt`,
+                // beside the system prompt's leading block.
+                let mut pending_session_context = None;
+                if let Some(hooks) = &hooks {
+                    let source = if resume.is_some() { "resume" } else { "startup" };
+                    let info = crate::agent::SessionStartInfo::new(source);
+                    match tokio::time::timeout(session::HOOK_TIMEOUT, hooks.session_start(&info))
+                        .await
+                    {
+                        Ok(reply) => {
+                            if let Some(message) = reply.system_text() {
+                                initial_events.push(AgentEvent::ProviderNotice {
+                                    kind: "hook_system_message".to_owned(),
+                                    data: json!({
+                                        "provider": "acp",
+                                        "hook": "session_start",
+                                        "message": message,
+                                    }),
+                                });
+                            }
+                            pending_session_context = reply.context_text().map(str::to_owned);
+                        },
+                        Err(_) => initial_events.push(AgentEvent::ProviderNotice {
+                            kind: "hook_timeout".to_owned(),
+                            data: json!({ "provider": "acp", "hook": "session_start" }),
+                        }),
+                    }
                 }
                 if !spec.policy.allow.is_empty() || !spec.policy.deny.is_empty() {
                     initial_events.push(AgentEvent::ProviderNotice {
@@ -572,19 +645,6 @@ impl AcpProvider {
                         .collect(),
                     cwd: Some(spec.cwd.display().to_string()),
                 });
-                let mut capabilities = self.capabilities(model.as_deref());
-                // Freeze THIS connection's negotiation, not a concurrent open's reply.
-                capabilities.images = init.agent_capabilities.prompt_capabilities.image;
-                capabilities.images_source = ImageSupportSource::Reported;
-                // Per session, not per instance: a concurrent opening refused by the agent
-                // teaches the provider (`mcp_refused`) while this one already has its
-                // servers. What THIS handshake did decides: servers given and kept → yes,
-                // dropped → no; no server given → what the instance knows.
-                capabilities.per_session_mcp = session_carries_mcp(
-                    !spec.mcp_servers.is_empty(),
-                    handshake.mcp_dropped,
-                    capabilities.per_session_mcp,
-                );
                 let core = session::Core::start(
                     session::CoreParts {
                         capabilities,
@@ -604,6 +664,8 @@ impl AcpProvider {
                         },
                         modes: handshake.modes,
                         shared: Arc::clone(&self.shared),
+                        hooks,
+                        pending_session_context,
                         initial_events,
                         pending_system_prompt,
                     },
@@ -929,6 +991,16 @@ impl AgentProvider for AcpProvider {
     fn capabilities(&self, model: Option<&str>) -> Capabilities {
         let model = model.or(self.config.default_model.as_deref());
         let mut capabilities = Capabilities::none();
+        // The tool/compaction loop stays `hooks: none` (`tool_call` is an announcement
+        // nothing answers), but this adapter composes `session/prompt`, so the
+        // lifecycle points served there are declared, one by one (contract v11).
+        capabilities.hook_points = Some(HookPoints {
+            session_start: true,
+            user_prompt_submit: true,
+            before_stop: false,
+            before_subagent_stop: false,
+            notification: true,
+        });
         capabilities.interactive_permissions = true;
         capabilities.permission_scopes = vec![
             PermissionScope::Once,
@@ -979,6 +1051,44 @@ impl AgentProvider for AcpProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HOOKS-PARITE: the notice names, per point, what the adapter does **not**
+    /// serve — and lists the lifecycle points it does serve (the boundaries it
+    /// composes itself). Dropping a point, or dressing the `tool_call`
+    /// announcement up as a tool hook, must fail here and in the conformance suite
+    /// (`hors_tour`).
+    #[test]
+    fn the_hooks_notice_names_every_point_and_claims_none_honoured() {
+        let provider = AcpProvider::new(config(&["agent"]));
+        let caps: Capabilities = AgentProvider::capabilities(&provider, None);
+        assert_eq!(caps.hooks, HookSupport::None);
+        let data = hooks_not_supported_data("acp", &caps, &HOOK_POINT_LIMITS);
+        assert_eq!(data["provider"], "acp");
+        let honoured: Vec<&str> = data["honored"]
+            .as_array()
+            .expect("honored")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            honoured,
+            vec!["session_start", "user_prompt_submit", "notification"]
+        );
+        let points = data["points"].as_object().expect("points");
+        assert_eq!(points.len(), 5);
+        for point in HookPoint::ALL {
+            assert_eq!(
+                points.contains_key(point.as_str()),
+                !honoured.contains(&point.as_str()),
+                "{point:?}"
+            );
+        }
+        assert_eq!(points["before_tool"], "announcement_only");
+        assert_eq!(points["after_tool"], "no_mid_turn_injection");
+        assert_eq!(points["before_compaction"], "not_carried");
+        assert_eq!(points["before_stop"], "not_carried");
+        assert_eq!(points["before_subagent_stop"], "not_carried");
+    }
 
     /// Review of #87: a session given servers that its own handshake kept carries them,
     /// whatever the instance learned meanwhile (a concurrent refusal); one dropped does

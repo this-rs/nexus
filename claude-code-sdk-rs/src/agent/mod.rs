@@ -36,8 +36,9 @@ pub mod roots;
 pub mod spec;
 
 pub use capabilities::{
-    Capabilities, ContextWindow, ContextWindowSource, CostBasis, HookSupport, ImageSupportSource,
-    PermissionScope, SandboxLevel, SubagentSupport,
+    Capabilities, ContextWindow, ContextWindowSource, CostBasis, HookPoint, HookPointLimit,
+    HookPoints, HookSupport, ImageSupportSource, PermissionScope, SandboxLevel, SubagentSupport,
+    hooks_not_supported_data,
 };
 pub use credentials::{
     CredentialRef, CredentialResolver, EnvCredentialResolver, KnownSecrets, RecordingResolver,

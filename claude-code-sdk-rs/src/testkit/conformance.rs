@@ -39,12 +39,13 @@ use super::scripted::{Script, ScriptedProvider, Step, steps};
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, BackgroundTask, BackgroundTaskKind,
     BackgroundTaskStatus, CancelScope, Capabilities, CompactionDirective, CompactionInfo,
-    CompactionPhase, CompactionTrigger, CostBasis, DeltaKind, EventStream, HookSupport,
-    HookVerdict, InputBlock, InterruptScope, McpServerSpec, ModelInfo, PermissionDecision,
-    PermissionScope, PolicyMode, ProviderError, ProviderKind, QuestionAnswer, QuestionAnswerItem,
-    QuestionReply, ReasoningEffort, ResumeToken, SandboxLevel, SessionHooks, SessionSpec,
-    StopReason, SubagentSupport, ToolCallInfo, ToolCategory, ToolPolicy, ToolResultInfo,
-    TurnContext, TurnDirective, TurnInput,
+    CompactionPhase, CompactionTrigger, CostBasis, DeltaKind, EventStream, HookPoint, HookPointLimit,
+    HookReply, HookSupport, HookVerdict, InputBlock, InterruptScope, McpServerSpec, ModelInfo,
+    NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo, ProviderError,
+    ProviderKind, QuestionAnswer, QuestionAnswerItem, QuestionReply, ReasoningEffort, ResumeToken,
+    SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo, StopInfo, StopReason, SubagentSupport,
+    SubagentStopInfo, ToolCallInfo, ToolCategory, ToolPolicy, ToolResultInfo, TurnContext,
+    TurnDirective, TurnInput,
 };
 
 /// Longest wait for one step of a scenario: an answer to a call, the next event
@@ -1458,11 +1459,41 @@ impl Drop for OutOfBand {
     }
 }
 
-/// Hooks that count their calls.
+/// Hooks that count their calls, point by point.
+///
+/// Every point of [`SessionHooks`] the contract names is counted, so a provider that
+/// runs no hook can be held to "none of them was played" — not only the two points
+/// around a tool.
 #[derive(Default)]
 struct CountingHooks {
     before_tool: AtomicU32,
     after_tool: AtomicU32,
+    before_compaction: AtomicU32,
+    session_start: AtomicU32,
+    user_prompt_submit: AtomicU32,
+    before_stop: AtomicU32,
+    before_subagent_stop: AtomicU32,
+    notification: AtomicU32,
+}
+
+impl CountingHooks {
+    /// The points that were played at least once.
+    fn called(&self) -> Vec<HookPoint> {
+        [
+            (HookPoint::BeforeTool, &self.before_tool),
+            (HookPoint::AfterTool, &self.after_tool),
+            (HookPoint::BeforeCompaction, &self.before_compaction),
+            (HookPoint::SessionStart, &self.session_start),
+            (HookPoint::UserPromptSubmit, &self.user_prompt_submit),
+            (HookPoint::BeforeStop, &self.before_stop),
+            (HookPoint::BeforeSubagentStop, &self.before_subagent_stop),
+            (HookPoint::Notification, &self.notification),
+        ]
+        .into_iter()
+        .filter(|(_, counter)| counter.load(Ordering::SeqCst) > 0)
+        .map(|(point, _)| point)
+        .collect()
+    }
 }
 
 #[async_trait]
@@ -1475,6 +1506,35 @@ impl SessionHooks for CountingHooks {
     async fn after_tool(&self, _result: &ToolResultInfo) -> Option<String> {
         self.after_tool.fetch_add(1, Ordering::SeqCst);
         None
+    }
+
+    async fn before_compaction(&self, _info: &CompactionInfo) -> Option<String> {
+        self.before_compaction.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    async fn session_start(&self, _info: &SessionStartInfo) -> HookReply {
+        self.session_start.fetch_add(1, Ordering::SeqCst);
+        HookReply::none()
+    }
+
+    async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
+        self.user_prompt_submit.fetch_add(1, Ordering::SeqCst);
+        HookReply::none()
+    }
+
+    async fn before_stop(&self, _info: &StopInfo) -> HookReply {
+        self.before_stop.fetch_add(1, Ordering::SeqCst);
+        HookReply::none()
+    }
+
+    async fn before_subagent_stop(&self, _info: &SubagentStopInfo) -> HookReply {
+        self.before_subagent_stop.fetch_add(1, Ordering::SeqCst);
+        HookReply::none()
+    }
+
+    async fn notification(&self, _info: &NotificationInfo) {
+        self.notification.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1620,7 +1680,7 @@ async fn appel_outil_resultat(ctx: &mut Ctx, prepared: &Prepared) {
                 Some(_) => {},
             },
         }
-        if ctx.caps.hooks == HookSupport::InProtocol {
+        if ctx.caps.serves_hook(HookPoint::BeforeTool) {
             let called = async {
                 while hooks.before_tool.load(Ordering::SeqCst) == 0
                     || hooks.after_tool.load(Ordering::SeqCst) == 0
@@ -1633,6 +1693,19 @@ async fn appel_outil_resultat(ctx: &mut Ctx, prepared: &Prepared) {
                     "`hooks` is `in_protocol` but the hooks of the spec were not called around the tool (before_tool: {}, after_tool: {})",
                     hooks.before_tool.load(Ordering::SeqCst),
                     hooks.after_tool.load(Ordering::SeqCst)
+                ));
+            }
+        } else {
+            // HOOKS-PARITE: a provider that runs no hook announces the call as a
+            // notification it does not answer (`item/started`, `tool_call`). Neither
+            // is a hook: the spec's hooks must not have been played around the call,
+            // and no announcement may be dressed up as a pre-tool control.
+            let before = hooks.before_tool.load(Ordering::SeqCst);
+            let after = hooks.after_tool.load(Ordering::SeqCst);
+            if before != 0 || after != 0 {
+                ctx.fail(format!(
+                    "`hooks` is {:?} but the spec's hooks were called around the tool (before_tool: {before}, after_tool: {after}): a notification the provider does not answer is not a hook",
+                    ctx.caps.hooks
                 ));
             }
         }
@@ -2448,8 +2521,9 @@ fn is_hooks_notice(event: &AgentEvent) -> bool {
 }
 
 async fn hors_tour(ctx: &mut Ctx, prepared: &Prepared) {
+    let hooks = Arc::new(CountingHooks::default());
     let mut spec = prepared.spec.clone();
-    spec.hooks = Some(Arc::new(CountingHooks::default()));
+    spec.hooks = Some(hooks.clone());
     let Some(session) = open_with(ctx, prepared, spec).await else {
         return;
     };
@@ -2474,8 +2548,73 @@ async fn hors_tour(ctx: &mut Ctx, prepared: &Prepared) {
             ctx.caps.hooks,
             first.map_or("nothing".to_owned(), |event| format!("`{}`", event.type_name()))
         ));
+    } else if let Some(AgentEvent::ProviderNotice { data, .. }) = first.as_ref() {
+        // HOOKS-PARITE: the notice names the points the provider DOES serve
+        // (`honored`) and, for each one it does not, why. The two sets partition the
+        // contract's points, and they agree with the capability — a forgotten point,
+        // an invented one, or a capability contradicted by its own notice is refused.
+        let honoured: Vec<String> = data
+            .get("honored")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let says_served = |point: HookPoint| honoured.iter().any(|name| name == point.as_str());
+        match data.get("points").and_then(Value::as_object) {
+            None => ctx.fail(format!(
+                "`hooks_not_supported` must name the residual limit of every point it does not serve, got {data}"
+            )),
+            Some(points) => {
+                for point in HookPoint::ALL {
+                    match points.get(point.as_str()) {
+                        None if !says_served(point) => ctx.fail(format!(
+                            "`hooks_not_supported` does not name `{}`: {data}",
+                            point.as_str()
+                        )),
+                        Some(_) if says_served(point) => ctx.fail(format!(
+                            "`hooks_not_supported` names `{}` although it says the point is served: {data}",
+                            point.as_str()
+                        )),
+                        Some(limit) => {
+                            if serde_json::from_value::<HookPointLimit>(limit.clone()).is_err() {
+                                ctx.fail(format!(
+                                    "`hooks_not_supported` gives `{}` the unknown limit {limit}",
+                                    point.as_str()
+                                ));
+                            }
+                        },
+                        None => {},
+                    }
+                }
+            },
+        }
+        for point in HookPoint::ALL {
+            let declared = ctx.caps.serves_hook(point);
+            if declared != says_served(point) {
+                ctx.fail(format!(
+                    "`hooks_not_supported` contradicts the capability about `{}`: the capability serves it = {declared}, the notice names it honoured = {}",
+                    point.as_str(),
+                    says_served(point)
+                ));
+            }
+        }
     }
     plain_turn(ctx, &*session, "the turn after the out-of-band event").await;
+    // Only the points the capability declares may have been played. A callback
+    // outside that set is a point dressed up as served — the exact false green
+    // this scenario exists to catch (an announcement called a tool hook).
+    for point in hooks.called() {
+        if !ctx.caps.serves_hook(point) {
+            ctx.fail(format!(
+                "`{}` was played although the capability does not serve it",
+                point.as_str()
+            ));
+        }
+    }
     let events = out_of_band.check(ctx);
     if events
         .iter()

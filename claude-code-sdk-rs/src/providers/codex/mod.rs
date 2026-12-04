@@ -78,7 +78,7 @@
 //! | `sandbox` | `workspace` (`workspace-write` on `thread/start`, `{"type":"workspaceWrite"}` on `turn/start`; `plan_only` is `read-only` / `readOnly`; full access is never sent) |
 //! | `secret_isolation` | yes: allowlisted environment, MCP credentials by variable *name* (`env_vars`, `bearer_token_env_var`, `env_http_headers`), never on argv |
 //! | `per_session_mcp` | yes: one process per session, servers given by `-c mcp_servers.<name>.…` |
-//! | `hooks` | `none`: Codex hooks are command files, v1 has no relay executable (A40); `SessionSpec::hooks` is ignored with `provider_notice { hooks_not_supported }` first on `out_of_band()` |
+//! | `hooks` | `none`: the app-server carries no per-call callback — `item/started` is a notification emitted when the item starts and answered by nothing, and the only pre-execution gate is an approval request (a permission for the tools that ask, allow/deny only, no input replacement, no injection). `SessionSpec::hooks` is ignored and `provider_notice { hooks_not_supported }` names, point by point, the residual limit of each (`HOOK_POINT_LIMITS`, `docs/hooks-parity.md`) first on `out_of_band()` |
 //! | `subagents` | `separate_thread`: the README documents `collabToolCall` and events keyed by `threadId`; the adapter gives `parent` = the child thread id. Delivery of the child's events is NOT VERIFIED |
 //! | `compaction_signal` | yes (`contextCompaction` item), trigger `auto` |
 //! | `thinking` | yes (`reasoning` items and deltas); a model that emits none just emits no `thinking` |
@@ -125,10 +125,10 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, ImageSupportSource,
-    McpServerSpec, McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth,
-    ProviderKind, ResumeToken, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode,
-    redact,
+    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, HookPoint,
+    HookPointLimit, HookPoints, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo,
+    PermissionScope, ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel,
+    SessionSpec, SubagentSupport, SystemPromptMode, HookSupport, hooks_not_supported_data, redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -139,6 +139,35 @@ pub mod transport;
 pub mod wire;
 
 pub use session::{CodexSession, policy_axes};
+
+/// The points of `SessionHooks` the app-server cannot serve, and why
+/// (`docs/hooks-parity.md`).
+///
+/// **Not served**: the tool/compaction loop. The only per-call event is
+/// `item/started`, a notification emitted when the item starts and answered by
+/// nothing: observing it is not controlling the call. The closest thing to a
+/// pre-execution gate is the approval request
+/// (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`,
+/// `item/permissions/requestApproval`, MCP elicitations): a **permission** for the
+/// commands, file changes and MCP calls that ask — a subset of the tools, allow/deny
+/// only, decided by the session's policy, never the host's hook table. `contextCompaction`
+/// is an announcement with no instruction channel, and `before_stop` is not carried by
+/// this adapter: the end of a turn is known once it completed, and keeping it going
+/// would mean opening another turn (see `docs/hooks-parity.md` §4).
+///
+/// **Served** (the boundaries the adapter composes itself, `Capabilities::hook_points`):
+/// `session_start` once at open, `user_prompt_submit` before `turn/start`, and
+/// `notification` when a call waits for a person.
+pub const HOOK_POINT_LIMITS: [(HookPoint, HookPointLimit); 5] = [
+    (HookPoint::BeforeTool, HookPointLimit::AnnouncementOnly),
+    (HookPoint::AfterTool, HookPointLimit::NoMidTurnInjection),
+    (
+        HookPoint::BeforeCompaction,
+        HookPointLimit::NoInstructionChannel,
+    ),
+    (HookPoint::BeforeStop, HookPointLimit::NotCarried),
+    (HookPoint::BeforeSubagentStop, HookPointLimit::NotCarried),
+];
 
 use transport::{Launch, Process};
 use wire::{
@@ -671,9 +700,17 @@ impl CodexProvider {
             cwd: spec.cwd.clone(),
         };
         let (process, inbound) = Process::spawn(&launch)?;
+        let resuming = resume.is_some();
         match self.handshake(&process, &spec, model.clone(), resume).await {
             Ok(thread) => {
                 let (approval, sandbox) = session::policy_axes(spec.policy.mode);
+                let effective_model = thread.model.clone().or_else(|| model.clone());
+                // The frozen snapshot comes first: the hook notice below reads which
+                // points this provider serves, so it cannot be built before it. The
+                // catalogue refinement of `images` happens after the read, below.
+                let mut capabilities = self.capabilities(effective_model.as_deref());
+                capabilities.images = false;
+                capabilities.images_source = ImageSupportSource::Unknown;
                 let mut initial_events = Vec::new();
                 // Said once, at the opening: an alias was resolved, or an extra directory the
                 // host asked for is not part of this session (see `agent::roots`).
@@ -686,8 +723,43 @@ impl CodexProvider {
                 if spec.hooks.is_some() {
                     initial_events.push(AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),
-                        data: json!({ "provider": "codex" }),
+                        data: hooks_not_supported_data("codex", &capabilities, &HOOK_POINT_LIMITS),
                     });
+                }
+                // The hooks object is kept only if this provider serves one of its
+                // points here: a table nobody calls would be dead weight.
+                let hooks = spec.hooks.clone().filter(|_| {
+                    crate::agent::HookPoint::ALL
+                        .iter()
+                        .any(|point| capabilities.serves_hook(*point))
+                });
+                // Claude Code's `SessionStart` (contract v7), once, before the first
+                // turn: what it adds for the model waits for the first `turn/start`.
+                let mut session_context = None;
+                if let Some(hooks) = &hooks {
+                    let source = if resuming { "resume" } else { "startup" };
+                    let info = crate::agent::SessionStartInfo::new(source);
+                    match tokio::time::timeout(session::HOOK_TIMEOUT, hooks.session_start(&info))
+                        .await
+                    {
+                        Ok(reply) => {
+                            if let Some(message) = reply.system_text() {
+                                initial_events.push(AgentEvent::ProviderNotice {
+                                    kind: "hook_system_message".to_owned(),
+                                    data: json!({
+                                        "provider": "codex",
+                                        "hook": "session_start",
+                                        "message": message,
+                                    }),
+                                });
+                            }
+                            session_context = reply.context_text().map(str::to_owned);
+                        },
+                        Err(_) => initial_events.push(AgentEvent::ProviderNotice {
+                            kind: "hook_timeout".to_owned(),
+                            data: json!({ "provider": "codex", "hook": "session_start" }),
+                        }),
+                    }
                 }
                 if !spec.policy.allow.is_empty() || !spec.policy.deny.is_empty() {
                     initial_events.push(AgentEvent::ProviderNotice {
@@ -695,7 +767,6 @@ impl CodexProvider {
                         data: json!({ "applies_to": "approval requests" }),
                     });
                 }
-                let effective_model = thread.model.clone().or_else(|| model.clone());
                 initial_events.push(AgentEvent::SessionStarted {
                     provider_session_id: Some(thread.thread.id.clone()),
                     model: effective_model.clone(),
@@ -730,9 +801,6 @@ impl CodexProvider {
                     .unwrap_or_default()
                     .models;
                 *self.models.lock().unwrap_or_else(PoisonError::into_inner) = models.clone();
-                let mut capabilities = self.capabilities(effective_model.as_deref());
-                capabilities.images = false;
-                capabilities.images_source = ImageSupportSource::Unknown;
                 if let Some(images) = models
                     .iter()
                     .find(|info| Some(&info.id) == effective_model.as_ref())
@@ -764,6 +832,8 @@ impl CodexProvider {
                         model: effective_model,
                         deltas: spec.deltas,
                         login_hint: Some(self.login_command()),
+                        hooks,
+                        session_context,
                         initial_events,
                     },
                     inbound,
@@ -1016,8 +1086,18 @@ impl AgentProvider for CodexProvider {
             capabilities.images_source = ImageSupportSource::Catalog;
         }
         capabilities.set_model_live = true;
-        // Hooks are `command`: `before_turn` is never asked, so no per-turn effort
-        // directive ever reaches a Codex session; the app-server's reasoning effort is a
+        // The tool/compaction loop stays `hooks: none` (`item/started` is an
+        // announcement nothing answers), but the adapter composes `thread/start`,
+        // `turn/start` and the permission asks itself: the lifecycle points served
+        // there are declared, one by one (contract v11, `HookPoint`).
+        capabilities.hook_points = Some(HookPoints {
+            session_start: true,
+            user_prompt_submit: true,
+            before_stop: false,
+            before_subagent_stop: false,
+            notification: true,
+        });
+        // `before_turn` is never asked: the app-server's reasoning effort is a
         // thread-level configuration, not a knob this session moves (contract v10).
         capabilities.reasoning_effort = false;
         capabilities.resume = true;
@@ -1298,6 +1378,44 @@ fn merge_catalog(default_model: Option<&str>, models: &[String], live: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HOOKS-PARITE: the notice names, per point, what the adapter does **not**
+    /// serve — and lists the lifecycle points it does serve (the boundaries it
+    /// composes itself). Dropping a point, or dressing the `item/started`
+    /// announcement up as a tool hook, must fail here and in the conformance suite
+    /// (`hors_tour`).
+    #[test]
+    fn the_hooks_notice_names_every_point_and_claims_none_honoured() {
+        let provider = CodexProvider::new(CodexConfig::new("codex-test"));
+        let caps: Capabilities = AgentProvider::capabilities(&provider, Some("gpt-fake"));
+        assert_eq!(caps.hooks, HookSupport::None);
+        let data = hooks_not_supported_data("codex", &caps, &HOOK_POINT_LIMITS);
+        assert_eq!(data["provider"], "codex");
+        let honoured: Vec<&str> = data["honored"]
+            .as_array()
+            .expect("honored")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            honoured,
+            vec!["session_start", "user_prompt_submit", "notification"]
+        );
+        let points = data["points"].as_object().expect("points");
+        assert_eq!(points.len(), 5);
+        for point in HookPoint::ALL {
+            assert_eq!(
+                points.contains_key(point.as_str()),
+                !honoured.contains(&point.as_str()),
+                "{point:?}"
+            );
+        }
+        assert_eq!(points["before_tool"], "announcement_only");
+        assert_eq!(points["after_tool"], "no_mid_turn_injection");
+        assert_eq!(points["before_compaction"], "no_instruction_channel");
+        assert_eq!(points["before_stop"], "not_carried");
+        assert_eq!(points["before_subagent_stop"], "not_carried");
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| (*n).to_owned()).collect()

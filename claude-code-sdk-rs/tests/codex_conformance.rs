@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,9 +18,10 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, CostBasis, CredentialRef,
-    CredentialResolver, EventStream, HealthStatus, InterruptScope, McpServerSpec, ModelPrice,
-    PermissionDecision, PermissionScope, PolicyMode, ProviderError, ProviderKind, QuestionAnswer,
-    ResumeToken, Secret, SessionSpec, StopReason, SubagentSupport, ToolPolicy, TurnInput,
+    CredentialResolver, EventStream, HealthStatus, HookReply, InterruptScope, McpServerSpec,
+    ModelPrice, NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo,
+    ProviderError, ProviderKind, QuestionAnswer, ResumeToken, Secret, SessionHooks, SessionSpec,
+    SessionStartInfo, StopReason, SubagentSupport, ToolPolicy, TurnInput,
 };
 use nexus_claude::providers::codex::wire;
 use nexus_claude::providers::codex::{CodexConfig, CodexProvider, MIN_APP_SERVER_VERSION};
@@ -1604,4 +1606,222 @@ async fn open_and_resume_refuse_a_codex_older_than_the_minimum_like_health_does(
             .expect("resume fails");
         assert_eq!(error, ProviderError::unsupported("app_server"), "{version}");
     }
+}
+
+
+/// `send_turn` under a deadline: a turn that deadlocks (the blocked path re-entering
+/// the state lock, for instance) must fail the test, not hang the CI.
+async fn send_bounded(session: &dyn AgentSession, input: TurnInput) -> Vec<AgentEvent> {
+    let stream = tokio::time::timeout(Duration::from_secs(10), session.send_turn(input))
+        .await
+        .expect("send_turn returns (a deadlock would hang the test)")
+        .expect("send_turn");
+    collect(stream).await
+}
+
+// ---------------------------------------------------------------------------
+// HOOKS-PARITE — the lifecycle points this adapter composes itself
+// ---------------------------------------------------------------------------
+
+/// Counts the lifecycle points the adapter asks, and answers what the test wants.
+#[derive(Default)]
+struct LifecycleHooks {
+    block: Option<String>,
+    prompt_context: Option<String>,
+    session_context: Option<String>,
+    system_message: Option<String>,
+    session_starts: AtomicU32,
+    prompts: AtomicU32,
+    notifications: AtomicU32,
+}
+
+#[async_trait]
+impl SessionHooks for LifecycleHooks {
+    async fn session_start(&self, _info: &SessionStartInfo) -> HookReply {
+        self.session_starts.fetch_add(1, Ordering::SeqCst);
+        let mut reply = HookReply::none();
+        reply.additional_context = self.session_context.clone();
+        reply.system_message = self.system_message.clone();
+        reply
+    }
+
+    async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        let mut reply = HookReply::none();
+        reply.block = self.block.clone();
+        reply.additional_context = self.prompt_context.clone();
+        reply
+    }
+
+    async fn notification(&self, _info: &NotificationInfo) {
+        self.notifications.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// HOOKS-PARITE: a blocked `user_prompt_submit` ends the turn **before**
+/// `turn/start`. The fake is the witness: it records every request it receives, and
+/// none of them is a turn.
+#[tokio::test]
+async fn a_blocked_prompt_sends_no_turn_start() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        block: Some("the graph refuses this prompt".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+    let events = send_bounded(&*session, TurnInput::text("go")).await;
+    assert!(
+        staging.requests("turn/start").is_empty(),
+        "a blocked prompt must send no `turn/start`, got {:?}",
+        staging.requests("turn/start")
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderNotice { kind, .. } if kind == "prompt_blocked"
+        )),
+        "{events:?}"
+    );
+    match done(&events) {
+        AgentEvent::Done {
+            num_turns,
+            result_text,
+            is_error,
+            ..
+        } => {
+            assert_eq!(*num_turns, 0);
+            assert!(!*is_error);
+            let text = result_text.as_deref().unwrap_or_default();
+            assert!(
+                text.starts_with("UserPromptSubmit operation blocked by hook:"),
+                "{text}"
+            );
+            assert!(text.contains("the graph refuses this prompt"), "{text}");
+        },
+        other => panic!("expected a `done`, got {other:?}"),
+    }
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: `session_start`'s context opens the first `turn/start` input and
+/// `user_prompt_submit`'s follows the prompt — the boundaries this adapter
+/// composes itself (contract v7), on the wire, not in a comment.
+#[tokio::test]
+async fn the_session_and_prompt_context_reach_the_first_turn_input() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        session_context: Some("START-CTX".into()),
+        prompt_context: Some("TURN-CTX".into()),
+        system_message: Some("welcome".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+    let _ = send_bounded(&*session, TurnInput::text("go")).await;
+    let starts = staging.requests("turn/start");
+    assert_eq!(starts.len(), 1, "one turn, one `turn/start`: {starts:?}");
+    let input = starts[0]["params"]["input"]
+        .as_array()
+        .expect("the turn input");
+    let texts: Vec<&str> = input
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["START-CTX", "go", "TURN-CTX"],
+        "session_start opens the input, user_prompt_submit follows the prompt"
+    );
+    assert_eq!(hooks.session_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: a call that waits for a person tells the host once
+/// (`notification`, `permission_prompt`), and the turn does not wait for it.
+#[tokio::test]
+async fn a_permission_ask_notifies_the_hook_once() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks::default());
+    let mut spec = staging.spec("permission_accordee");
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+    let mut stream = session
+        .send_turn(TurnInput::text("go"))
+        .await
+        .expect("send_turn");
+    let ask = next_matching(&mut stream, |event| {
+        matches!(event, AgentEvent::PermissionAsk { .. })
+    })
+    .await;
+    if let AgentEvent::PermissionAsk { request_id, .. } = &ask {
+        session
+            .answer_permission(request_id, PermissionDecision::allow_once())
+            .await
+            .expect("answer_permission");
+    }
+    let _ = collect(stream).await;
+    // The notification is spawned, never awaited by the turn: bounded wait.
+    for _ in 0..200 {
+        if hooks.notifications.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        hooks.notifications.load(Ordering::SeqCst),
+        1,
+        "one permission ask, one notification"
+    );
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: a blocking hook that also carries a `system_message` keeps
+/// everything on the ONE stream the turn reserved — the message first, then
+/// `prompt_blocked`, then `done { num_turns: 0 }` — no request leaves, and the slot
+/// is free for the next turn (no `TurnInProgress`, no deadlock on the state lock).
+#[tokio::test]
+async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        block: Some("stop".into()),
+        prompt_context: Some("never delivered".into()),
+        system_message: Some("say this to the user".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging.provider().open(spec).await.expect("the session opens");
+
+    let events = send_bounded(&*session, TurnInput::text("go")).await;
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderNotice { kind, .. } => Some(kind.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec!["hook_system_message", "prompt_blocked"],
+        "the hook's message keeps its place on the returned stream: {events:?}"
+    );
+    assert!(matches!(
+        done(&events),
+        AgentEvent::Done { num_turns: 0, .. }
+    ));
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert!(staging.requests("turn/start").is_empty());
+
+    // The slot was released: the next turn is accepted (and blocked again), never
+    // answered `TurnInProgress`.
+    let again = send_bounded(&*session, TurnInput::text("go again")).await;
+    assert!(matches!(done(&again), AgentEvent::Done { num_turns: 0, .. }));
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert!(staging.requests("turn/start").is_empty(), "still no turn/start");
+    let _ = session.close().await;
 }

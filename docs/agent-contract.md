@@ -247,11 +247,20 @@ pub struct SessionSpec {
   Une notice `system_message` est `provider_notice { kind: "hook_system_message", data: { provider, hook,
   message } }` (le CLI l'affiche « <Event> says: <message> » à l'utilisateur, jamais au modèle). Un hook
   sans réponse dans le délai est ignoré comme les autres (`hook_timeout`) : rien n'est bloqué.
-  `Capabilities.hooks` dit si le provider les appelle (`in_protocol`), sait seulement lancer une
-  commande (`command` — pas d'exécutable relais en v1) ou ne sait pas (`none`). Dans les deux
-  derniers cas `open()` **ignore** `spec.hooks` et le backend applique son repli (injection par tour,
-  observation de `ToolResult`) : c'est le seul cas où un champ de `SessionSpec` est ignoré, et il est
-  signalé par un `ProviderNotice { kind: "hooks_not_supported" }` en tête de `out_of_band()`.
+  `Capabilities.hooks` dit si le provider appelle les hooks **de la boucle outil/compaction**
+  (`in_protocol`), sait seulement lancer une commande (`command` — pas d'exécutable relais en v1) ou
+  ne sait pas (`none`). Dans les deux derniers cas `open()` **ignore** ces trois points et le backend
+  applique son repli (injection par tour, observation de `ToolResult`), signalé par un
+  `ProviderNotice { kind: "hooks_not_supported" }` en tête de `out_of_band()`.
+  Les points de **cycle de vie** servis hors boucle (les frontières que l'adaptateur compose
+  lui-même : `session_start` avant le premier tour, `user_prompt_submit` avant la requête,
+  `notification` quand un outil attend une personne) sont déclarés par
+  `Capabilities.hook_points` (additif ; absent ⇒ dérivé de `hooks`, `InProtocol` → tous). La notice
+  dit alors l'état **point par point** : `data.honored` liste les points servis, `data.points` donne
+  pour chacun des autres la limite du protocole (`HookPointLimit` : `announcement_only`,
+  `no_mid_turn_injection`, `no_instruction_channel`, `not_carried`). Quelle que soit la case, **une
+  annonce émise une fois l'appel démarré ne contrôle pas l'appel**. Matrice et preuves :
+  `docs/hooks-parity.md`.
 - Extensions reconnues en v1 : `claude_code` = `{ cli_path, setting_sources, betas, fallback_model,
   permission_prompt_tool, append_system_prompt_preset, extra_args }` ; `codex` =
   `{ codex_home, sandbox }` ; `acp` = `{ command, args }` (normalement portés par l'instance).
@@ -337,7 +346,8 @@ puis affectation des champs.
 | `sandbox` | `none \| workspace \| full` | `none` : information pour l'utilisateur (ce qui isole les outils), **pas une barrière** : `trust` s'ouvre sur tout provider (décision du 2026-10-07, remplace A35) |
 | `secret_isolation` | `bool` | `false` : le registre refuse l'instance pour un projet soumis au consentement (porte A32) ; jamais ouvert « quand même » |
 | `per_session_mcp` | `bool` | `open()` avec `mcp_servers` non vide → `Unsupported { capability: "per_session_mcp" }` |
-| `hooks` | `in_protocol \| command \| none` | `spec.hooks` ignoré + `provider_notice { kind: "hooks_not_supported" }` ; repli backend (A7) |
+| `hooks` | `in_protocol \| command \| none` | Boucle outil/compaction : `none` ⇒ ces trois points de `spec.hooks` sont ignorés + `provider_notice { kind: "hooks_not_supported" }` nommant, point par point, la limite du protocole (`data.points`) et les points servis (`data.honored`) ; repli backend (A7). Les points de cycle de vie servis hors boucle sont dans `hook_points` (cf. `docs/hooks-parity.md`) |
+| `hook_points` | `{session_start, user_prompt_submit, before_stop, before_subagent_stop, notification}` (optionnel) | Absent : chaque point suit `hooks` (`in_protocol` → tous). Présent : seuls les points vrais sont servis ; les autres sont nommés dans la notice `hooks_not_supported`. Un point servi par la capacité et absent de `honored`, ou l'inverse, fait échouer la conformité |
 | `subagents` | `nested \| separate_thread \| none` | `none` : repli par session enfant PO (A18) ; `separate_thread` : les événements de l'enfant portent `parent` = identifiant du fil enfant |
 | `compaction_signal` | `bool` | Aucun `compaction` émis ; le backend ne promet pas de bandeau ; `before_compaction` jamais appelé |
 | `compaction_manual` | `bool` | `compact` → `Unsupported { capability: "compaction_manual" }` (le CLI compacte seul : Claude Code reçoit `/compact` comme un prompt) ; le backend n'offre pas de compaction manuelle. Présent : `compact(instructions)` résume l'historique hors seuil (voir ci-dessous) |
@@ -347,7 +357,7 @@ puis affectation des champs.
 | `tools` | `bool` | `open()` avec `mcp_servers` non vide ou préflight d'outil → `ModelNoTools` |
 | `context_window` | `Option<{ value: u64, source: reported \| catalog \| configured \| probed \| assumed }>` | `None` : budget en tokens impossible → run budgété refusé (A21) ; jamais de 200000 implicite |
 | `set_model_live` | `bool` | `set_model` → `Unsupported { capability: "set_model_live" }` ; une directive `before_turn` → `provider_notice { model_directive_ignored }` ; modèle verrouillé dans l'UI. Présent : le modèle ACTIF (après `set_model` ou directive) gouverne la fenêtre de compaction et la base de coût du tour ; `capabilities()` reste l'instantané d'ouverture (A4) |
-| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex : hooks `command`, `before_turn` jamais appelé ; ACP : hooks `none`). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
+| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex et ACP : `hooks = none`, `before_turn` jamais appelé — l'effort de Codex se règle au lancement du tour). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
 | `native_question` | `bool` | Aucun `question` natif ; le backend synthétise `ask_user_question` et répond par un tour utilisateur (A45) ; `answer_question` → `Unsupported` |
 | `images_source` | `unknown \| adapter \| catalog \| reported \| configured \| probed` | v11 : provenance du booléen `images`, défaut `unknown` pour les anciens instantanés ; inconnu ne constitue pas un refus du modèle ; déclaration catalogue/handshake ne constitue pas une mesure visuelle |
 | `tool_cancel` | `bool` | `cancel_tools` → `Unsupported { capability: "tool_cancel" }` ; seul `interrupt` reste |

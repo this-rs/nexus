@@ -45,10 +45,11 @@ use super::wire::{
     TurnStartParams, TurnStartResult, UserInput,
 };
 use crate::agent::{
-    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, InputBlock,
-    InterruptOutcome, InterruptScope, PermissionDecision, PermissionScope, PolicyDecision,
-    PolicyMode, ProcessDiagnostic, ProviderError, ProviderKind, QuestionAnswer, ResumeToken,
-    SessionLimits, StopReason, ToolPolicy, TurnInput,
+    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, HookReply,
+    InputBlock, InterruptOutcome, InterruptScope, NotificationInfo, PermissionDecision,
+    PermissionScope, PolicyDecision, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError,
+    ProviderKind, QuestionAnswer, ResumeToken, SessionHooks, SessionLimits, StopReason, ToolPolicy,
+    TurnInput, prompt_blocked_text,
 };
 
 /// Capacity of the out-of-band buffer.
@@ -56,6 +57,11 @@ pub(crate) const OUT_OF_BAND_CAPACITY: usize = 1024;
 
 /// How long `turn/start` and `turn/interrupt` may take to be answered.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest a hook may take before it is skipped (`hook_timeout`) — the native
+/// harness's `NativeConfig::hook_timeout` default: a hook advises, it never holds
+/// the session.
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maps a neutral policy mode to the two Codex axes (contract §6): `ask` and
 /// `auto_edits` → `on-request` + `workspace-write`; `plan_only` → `on-request` +
@@ -177,6 +183,11 @@ pub(crate) struct Core {
     extra_dirs: Vec<String>,
     turn_timeout_ms: Option<u64>,
     ceiling: Option<ToolPolicy>,
+    /// The host's hooks at the boundaries this adapter composes itself
+    /// (`session_start`, `user_prompt_submit`, `notification`); `None` when the host
+    /// gave none or when this provider serves none of those points.
+    hooks: Option<Arc<dyn SessionHooks>>,
+    hook_timeout: Duration,
     state: Mutex<State>,
     wake: Notify,
     turn_known: Notify,
@@ -198,6 +209,11 @@ pub(crate) struct CoreParts {
     pub(crate) model: Option<String>,
     pub(crate) deltas: bool,
     pub(crate) login_hint: Option<String>,
+    /// The host's hooks, kept only when this provider serves at least one point.
+    pub(crate) hooks: Option<Arc<dyn SessionHooks>>,
+    /// What `session_start` added for the model, delivered with the first turn
+    /// (Claude Code opens the first user message with it).
+    pub(crate) session_context: Option<String>,
     pub(crate) initial_events: Vec<AgentEvent>,
 }
 
@@ -224,6 +240,7 @@ impl Core {
             pending: HashMap::new(),
             policy: parts.policy,
             model: parts.model,
+            session_context: parts.session_context,
             map,
         };
         for event in parts.initial_events {
@@ -238,6 +255,8 @@ impl Core {
             extra_dirs: parts.extra_dirs,
             turn_timeout_ms: parts.limits.turn_timeout_ms,
             ceiling: parts.ceiling,
+            hooks: parts.hooks,
+            hook_timeout: HOOK_TIMEOUT,
             state: Mutex::new(state),
             wake: Notify::new(),
             turn_known: Notify::new(),
@@ -271,6 +290,94 @@ impl Core {
 
     fn is_closed(&self) -> bool {
         self.lock().closed
+    }
+
+    /// Asks the host's `user_prompt_submit` about the input of the turn (Claude
+    /// Code's `UserPromptSubmit`, contract v7), before anything of the turn reaches
+    /// the provider. A hook that does not answer in time is skipped (`hook_timeout`)
+    /// and the turn goes on: a hook advises, it never holds the session.
+    async fn user_prompt_submit(&self, prompt: &str) -> HookReply {
+        let Some(hooks) = &self.hooks else {
+            return HookReply::none();
+        };
+        let info = PromptInfo::new(prompt);
+        match tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)).await {
+            Ok(reply) => {
+                self.hook_system_message("user_prompt_submit", &reply);
+                reply
+            },
+            Err(_) => {
+                self.notice(
+                    "hook_timeout",
+                    json!({ "provider": "codex", "hook": "user_prompt_submit" }),
+                );
+                HookReply::none()
+            },
+        }
+    }
+
+    /// Shows a hook's `system_message` to the user (Claude Code: "<Event> says: …").
+    fn hook_system_message(&self, hook: &str, reply: &HookReply) {
+        if let Some(message) = reply.system_text() {
+            self.notice(
+                "hook_system_message",
+                json!({ "provider": "codex", "hook": hook, "message": message }),
+            );
+        }
+    }
+
+    /// Tells the host, without waiting for it, that a call waits for a person
+    /// (Claude Code's `Notification`, type `permission_prompt`). Its answer is not
+    /// read and the turn does not wait for it.
+    fn notify_permission_prompt(&self, tool: &str) {
+        let Some(hooks) = Arc::clone(&self.hooks) else {
+            return;
+        };
+        let info = NotificationInfo::permission_prompt(tool);
+        let timeout = self.hook_timeout;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(timeout, hooks.notification(&info)).await;
+        });
+    }
+
+    /// The turn a blocked `user_prompt_submit` ends: no `turn/start` leaves, the
+    /// reason is said, and the reservation closes with `done { num_turns: 0 }`
+    /// carrying the CLI's exact text.
+    ///
+    /// The events go to the stream `send_turn` already reserved, not to a new one: a
+    /// `system_message` the hook emitted before blocking must keep its place (notice,
+    /// then `prompt_blocked`, then `done`). No lock is taken here — the caller passes
+    /// what it read under its own lock.
+    fn blocked_turn(
+        &self,
+        sink: &mpsc::UnboundedSender<AgentEvent>,
+        prompt: &str,
+        reason: &str,
+        model: Option<String>,
+    ) {
+        let _ = sink.send(AgentEvent::ProviderNotice {
+            kind: "prompt_blocked".to_owned(),
+            data: json!({
+                "provider": "codex",
+                "hook": "user_prompt_submit",
+                "reason": reason,
+            }),
+        });
+        let _ = sink.send(AgentEvent::Done {
+            stop_reason: StopReason::Completed,
+            subtype: None,
+            is_error: false,
+            result_text: Some(prompt_blocked_text(reason, prompt)),
+            usage: crate::agent::Usage::default(),
+            cost: crate::agent::Cost::default(),
+            duration_ms: 0,
+            duration_api_ms: None,
+            num_turns: 0,
+            model,
+            provider_session_id: Some(self.thread_id.clone()),
+            structured_output: None,
+            error: None,
+        });
     }
 
     fn notice(&self, kind: &str, data: Value) {
@@ -426,6 +533,9 @@ impl Core {
     /// Registers the request, then emits its events (the request is answerable as
     /// soon as the consumer sees the `permission_ask`).
     fn raise(&self, rpc_id: Value, ask: Ask) {
+        // A call now waits for a person: Claude Code's `Notification`
+        // (`permission_prompt`, contract v7), told once, without waiting for it.
+        self.notify_permission_prompt(&ask.tool);
         let request_id = format!("codex-ask-{}", self.ask_seq.fetch_add(1, Ordering::SeqCst));
         self.lock().pending.insert(
             request_id.clone(),
@@ -556,6 +666,47 @@ async fn pump(core: Arc<Core>, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
     }
 }
 
+/// The turn slot `send_turn` takes before it awaits a hook.
+///
+/// A `send_turn` future can be dropped while it waits (`interrupt`, a cancelled turn,
+/// a dropped stream). Without this guard the reservation would stay in `State::turn`
+/// for the life of the session and every later `send_turn` would answer
+/// `TurnInProgress`. Disarmed once the turn is real (`turn/start` accepted): from then
+/// on the turn's own terminal event releases the slot.
+struct TurnSlot {
+    core: Arc<Core>,
+    seq: u64,
+    armed: bool,
+}
+
+impl TurnSlot {
+    fn take(core: Arc<Core>, seq: u64) -> Self {
+        Self {
+            core,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.core.lock();
+        // A newer turn owns the slot: never clear someone else's.
+        if state.turn_seq == self.seq {
+            state.turn = None;
+            state.turn_id = None;
+        }
+    }
+}
+
 /// A live Codex session.
 pub struct CodexSession {
     core: Arc<Core>,
@@ -604,8 +755,14 @@ impl AgentSession for CodexSession {
         if input.joined_text().trim().is_empty() && !input.has_images() {
             return Err(ProviderError::invalid("a turn needs some text"));
         }
+        let prompt = input.joined_text();
         let (sender, receiver) = mpsc::unbounded_channel();
-        let (seq, params) = {
+        // The blocked path answers on the SAME stream: a `system_message` the hook
+        // emits before blocking must not be thrown away with a dropped receiver.
+        let sink = sender.clone();
+        // The turn slot is taken BEFORE the hook runs, so a second concurrent
+        // `send_turn` is refused here instead of asking the hook twice.
+        let seq = {
             let mut state = self.core.lock();
             if state.closed {
                 return Err(ProviderError::Closed);
@@ -623,17 +780,62 @@ impl AgentSession for CodexSession {
             {
                 return Err(ProviderError::unsupported("images"));
             }
-            // No set_model can interleave between the gate and this wire snapshot.
-            let params = self.core.turn_params(&state, &input);
             state.turn = Some(sender);
             state.turn_id = None;
             state.stop = None;
             state.turn_seq += 1;
             state.map.begin_turn();
-            (state.turn_seq, params)
+            state.turn_seq
         };
-        let params =
-            serde_json::to_value(params).map_err(|_| ProviderError::protocol("turn parameters"))?;
+        // Releases the reservation if this future is dropped mid-hook (interrupt,
+        // cancelled turn, dropped stream): the session must not stay in
+        // `TurnInProgress` because an abandoned `send_turn` kept the slot.
+        let mut slot = TurnSlot::take(Arc::clone(&self.core), seq);
+        // Claude Code's `UserPromptSubmit` (contract v7): asked before anything of the
+        // turn reaches the provider. A blocked prompt never sends `turn/start`.
+        let submitted = self.core.user_prompt_submit(&prompt).await;
+        if let Some(reason) = submitted.block_reason() {
+            // The guard must be gone before anything else touches the state; the
+            // events go to the stream already reserved, so the hook's own
+            // `system_message` keeps its place ahead of `prompt_blocked`.
+            let model = {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.turn = None;
+                }
+                state.model.clone()
+            };
+            slot.disarm();
+            self.core.blocked_turn(&sink, &prompt, reason, model);
+            drop(sink);
+            return Ok(Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+            ));
+        }
+        let params = {
+            let mut state = self.core.lock();
+            if state.turn_seq != seq || state.turn.is_none() {
+                return Err(ProviderError::Closed);
+            }
+            // No set_model can interleave between the gate and this wire snapshot.
+            let mut params = self.core.turn_params(&state, &input);
+            // `session_start`'s context opens the first user message, and
+            // `user_prompt_submit`'s follows the prompt, as the native harness does.
+            if let Some(text) = state.session_context.take() {
+                params.input.insert(0, UserInput::Text { text });
+            }
+            if let Some(text) = submitted.context_text() {
+                params.input.push(UserInput::Text {
+                    text: text.to_owned(),
+                });
+            }
+            params
+        };
+        let params = match serde_json::to_value(params) {
+            Ok(params) => params,
+            // The reservation is released by `slot` when this function returns.
+            Err(_) => return Err(ProviderError::protocol("turn parameters")),
+        };
         let started = self
             .core
             .process
@@ -644,15 +846,12 @@ impl AgentSession for CodexSession {
                 .map_err(|_| ProviderError::protocol("malformed `turn/start` result"))
         }) {
             Ok(result) => result.turn.id,
-            Err(error) => {
-                // No stream was handed out: the refusal is the answer of `send_turn`.
-                let mut state = self.core.lock();
-                if state.turn_seq == seq {
-                    state.turn = None;
-                }
-                return Err(error);
-            },
+            // No stream was handed out: the refusal is the answer of `send_turn`, and
+            // the reservation is released by `slot`.
+            Err(error) => return Err(error),
         };
+        // The turn is real from here on: its own terminal event clears the slot.
+        slot.disarm();
         {
             let mut state = self.core.lock();
             if state.turn_seq == seq && state.turn.is_some() && state.turn_id.is_none() {
