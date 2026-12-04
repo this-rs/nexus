@@ -1534,6 +1534,64 @@ mod tests {
         );
     }
 
+    /// The PREFLIGHT CHILD PROCESS observes the closed minimal context: a shim `codex --version`
+    /// dumps the NAMES of its environment variables, and a synthetic canary (invented, never a
+    /// real secret) is ABSENT from the version env and PRESENT in the app env — observed in the
+    /// child, not read from a private field (review of 9280d17c).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_version_child_process_does_not_see_mcp_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = tempfile::tempdir().unwrap();
+        let dumps = tempfile::tempdir().unwrap();
+        let codex = shim.path().join("codex");
+        std::fs::write(
+            &codex,
+            "#!/bin/sh\nenv | sed 's/=.*//' > \"$NEXUS_DUMP\" 2>/dev/null\necho 0.200.0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = CodexConfig::new("inst");
+        config.program = codex; // absolute shim -> run_version executes it directly
+        let provider = CodexProvider::new(config);
+        let instance = vec![("CODEX_HOME".to_string(), "/tmp/codex-home".to_string())];
+        let mut session = std::collections::BTreeMap::new();
+        session.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let mut mcp = std::collections::BTreeMap::new();
+        mcp.insert("NEXUS_MCP_CANARY".to_string(), "invented-token".to_string());
+        let (version, app) = split_launch_env(&instance, &session, &mcp);
+        let cwd = std::env::temp_dir();
+        // Version env: the canary name must NOT reach `codex --version`.
+        let version_dump = dumps.path().join("version");
+        let mut version_env = version;
+        version_env.push((
+            "NEXUS_DUMP".to_string(),
+            version_dump.to_string_lossy().into_owned(),
+        ));
+        let _ = provider
+            .run_version(version_env, cwd.clone())
+            .await
+            .unwrap();
+        let version_names = std::fs::read_to_string(&version_dump).unwrap();
+        assert!(
+            !version_names.contains("NEXUS_MCP_CANARY"),
+            "the version child must not see the MCP credential: {version_names:?}"
+        );
+        // App env: the canary name IS there (the app-server needs it).
+        let app_dump = dumps.path().join("app");
+        let mut app_env = app;
+        app_env.push((
+            "NEXUS_DUMP".to_string(),
+            app_dump.to_string_lossy().into_owned(),
+        ));
+        let _ = provider.run_version(app_env, cwd).await.unwrap();
+        let app_names = std::fs::read_to_string(&app_dump).unwrap();
+        assert!(
+            app_names.contains("NEXUS_MCP_CANARY"),
+            "the app-server env carries the MCP credential: {app_names:?}"
+        );
+    }
+
     /// Measured: the server lists 8 models, the configuration declared `gpt-6.2-astra`
     /// (default) which it refuses; the live list is the truth.
     #[test]
