@@ -2115,10 +2115,22 @@ async fn a_terminal_before_the_deferred_answer_keeps_the_slot_and_the_context() 
 
     // The owner resolved: a REAL second turn runs, and its input carries no START-CTX.
     let second = send_bounded(&*session, TurnInput::text("again")).await;
-    assert!(
-        matches!(done(&second), AgentEvent::Done { .. }),
-        "{second:?}"
-    );
+    match done(&second) {
+        AgentEvent::Done {
+            stop_reason,
+            is_error,
+            error,
+            result_text,
+            ..
+        } => {
+            // A real completed turn, never an error or a timeout dressed as a `done`.
+            assert_eq!(*stop_reason, StopReason::Completed);
+            assert!(!is_error);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(result_text.as_deref(), Some("two"));
+        },
+        other => panic!("expected a completed `done`, got {other:?}"),
+    }
     let starts = staging.requests("turn/start");
     assert_eq!(starts.len(), 2, "one turn per admission: {starts:?}");
     let second_input: Vec<&str> = starts[1]["params"]["input"]
@@ -2248,7 +2260,14 @@ async fn a_cancel_never_precedes_the_turn_it_cancels() {
         .await
         .expect("interrupt");
     std::fs::write(&gate, b"go").expect("the gate is written");
-    let _ = tokio::time::timeout(Duration::from_secs(10), sending).await;
+    let sent = tokio::time::timeout(Duration::from_secs(10), sending)
+        .await
+        .expect("the send answers")
+        .expect("the task did not panic");
+    assert!(
+        sent.is_ok(),
+        "the dispatch is accepted once the turn is real"
+    );
 
     // The cancel exists (it was not silently dropped) and follows the turn.
     let mut order: Vec<String> = Vec::new();

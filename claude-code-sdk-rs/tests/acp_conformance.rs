@@ -2509,10 +2509,20 @@ async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
     );
 
     let second = send_bounded(&*session, TurnInput::text("again")).await;
-    assert!(
-        matches!(done(&second), AgentEvent::Done { .. }),
-        "{second:?}"
-    );
+    match done(&second) {
+        AgentEvent::Done {
+            stop_reason,
+            is_error,
+            error,
+            ..
+        } => {
+            // A real completed turn, never an error or a timeout dressed as a `done`.
+            assert_eq!(*stop_reason, StopReason::Completed);
+            assert!(!is_error);
+            assert!(error.is_none(), "{error:?}");
+        },
+        other => panic!("expected a completed `done`, got {other:?}"),
+    }
     let prompts = staging.requests("session/prompt");
     assert_eq!(prompts.len(), 2, "one prompt per admission: {prompts:?}");
     let texts = text_blocks(&prompts[1]["params"]["prompt"]);
@@ -2546,7 +2556,11 @@ async fn a_cancel_never_precedes_the_prompt_it_cancels() {
         .interrupt(InterruptScope::Turn)
         .await
         .expect("interrupt");
-    let _ = tokio::time::timeout(Duration::from_secs(5), sending).await;
+    let sent = tokio::time::timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("the send answers")
+        .expect("the task did not panic");
+    assert!(sent.is_ok(), "the prompt is written once the turn is real");
 
     let mut order: Vec<String> = Vec::new();
     for _ in 0..400 {

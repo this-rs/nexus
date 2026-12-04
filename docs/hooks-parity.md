@@ -81,7 +81,9 @@ dès qu'un point est servi (voir §5, dépendance de pin).
   (jamais au tour courant relu plus tard) et reprend la gate, puis revérifie `seq` + tour actif +
   `Written` avant sa dernière écriture — un tour terminé ou un tour plus récent ne reçoit donc
   jamais l'annulation d'un autre. Le test d'ordre (interrupt pendant que la réponse `turn/start`
-  est **différée**) exige que l'annulation existe **et** suive le tour.
+  est **différée**) exige que l'envoi soit **accepté**, que l'annulation existe **et** qu'elle
+  suive le tour ; le second tour, lui, doit être un `done { Completed, is_error: false }` — un
+  `done` d'erreur ou de timeout ne compte pas comme un tour réussi.
 - **Ownership distinct du flux** : l'admission d'un tour est refusée tant que le propriétaire du
   dispatch n'a pas résolu (`owner_pending`), **même si le terminal du tour est déjà arrivé** — une
   réponse `turn/start` tardive (valide, malformée ou en timeout) ne peut donc ni s'appliquer à un
