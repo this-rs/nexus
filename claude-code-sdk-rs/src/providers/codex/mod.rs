@@ -688,9 +688,9 @@ impl CodexProvider {
         // The version check runs with a CLOSED, minimal context so it sees the SAME PATH/cwd as
         // the app-server — instance vars plus the session's own — but NEVER the MCP env (which
         // carries generated credentials) and NEVER the API secret (added below). `codex
-        // --version` must not receive a token (review of 3db8122f).
-        let mut version_env = self.instance_env();
-        version_env.extend(spec.env.set.iter().map(|(n, v)| (n.clone(), v.clone())));
+        // --version` must not receive a token (review of 365dfad5).
+        let (version_env, mut env) =
+            split_launch_env(&self.instance_env(), &spec.env.set, &mcp.env);
         self.checked_version(&version_env, &spec.cwd).await?;
         let model = spec
             .model
@@ -701,9 +701,6 @@ impl CodexProvider {
             .resolve(&self.config.instance_id, &self.config.credential)
             .await?;
         self.ensure_home()?;
-        // The APP-SERVER gets the session env PLUS the MCP env and the API secret.
-        let mut env = version_env;
-        env.extend(mcp.env.iter().map(|(n, v)| (n.clone(), v.clone())));
         if let Some(secret) = &secret {
             env.push((CODEX_API_KEY_ENV.to_owned(), secret.expose().to_owned()));
         }
@@ -1235,6 +1232,23 @@ fn env_name(parts: &[&str]) -> String {
         .collect()
 }
 
+/// Splits the launch environment of a session (HOST-TOOLCHAIN secret boundary, review of
+/// 365dfad5): the VERSION preflight gets a CLOSED minimal context — instance vars plus the
+/// session's own — so it sees the SAME PATH/cwd as the app-server but NEVER the MCP env's
+/// generated credentials. The APP-SERVER gets that PLUS the MCP env (and, later, the API
+/// secret). A token must never reach `codex --version`.
+fn split_launch_env(
+    instance: &[(String, String)],
+    session: &std::collections::BTreeMap<String, String>,
+    mcp_env: &std::collections::BTreeMap<String, String>,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut version = instance.to_vec();
+    version.extend(session.iter().map(|(n, v)| (n.clone(), v.clone())));
+    let mut app = version.clone();
+    app.extend(mcp_env.iter().map(|(n, v)| (n.clone(), v.clone())));
+    (version, app)
+}
+
 /// Builds the `-c` overrides and the secret environment of the MCP servers.
 ///
 /// Refuses (`invalid_request`, nothing echoed): a server name that is not
@@ -1444,18 +1458,21 @@ mod tests {
         list.iter().map(|n| (*n).to_owned()).collect()
     }
 
-    /// The VERSION is read from the environment the caller passes (instance + session), not the
-    /// instance's alone: a `codex` named by the session PATH is versioned, and an old one is
-    /// rejected while a supported one passes — helpers swapped both ways, no account, no turn
-    /// (review of 3db8122f: `checked_version` must use the final env, not `instance_env`).
+    /// The VERSION is read from the environment the caller passes (instance + session) AND from
+    /// its cwd: a `codex` named by a relative `bin` resolves against the cwd. An old helper is
+    /// rejected as UNSUPPORTED (not `cli_not_found` — a genuine preflight, not an ENOENT), a
+    /// supported one passes; the SAME PATH gives two verdicts under two cwds (review of 365dfad5).
     #[cfg(unix)]
     #[tokio::test]
-    async fn checked_version_versions_the_passed_env_not_the_instance() {
+    async fn checked_version_versions_the_passed_env_and_cwd_not_the_instance() {
         use std::os::unix::fs::PermissionsExt;
-        let old = tempfile::tempdir().unwrap();
-        let supported = tempfile::tempdir().unwrap();
-        for (dir, version) in [(&old, "0.1.0"), (&supported, "0.200.0")] {
-            let f = dir.path().join("codex");
+        let a = tempfile::tempdir().unwrap(); // old codex at A/codex (0.1.0)
+        let b = tempfile::tempdir().unwrap(); // supported codex at B/bin/codex (0.200.0)
+        std::fs::create_dir_all(b.path().join("bin")).unwrap();
+        for (f, version) in [
+            (a.path().join("codex"), "0.1.0"),
+            (b.path().join("bin/codex"), "0.200.0"),
+        ] {
             std::fs::write(&f, format!("#!/bin/sh\necho {version}\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -1463,34 +1480,57 @@ mod tests {
         config.program = "codex".into(); // bare -> resolved from the PASSED env PATH
         let provider = CodexProvider::new(config);
         let cwd = std::env::temp_dir();
-        let env_for = |dir: &tempfile::TempDir| {
-            vec![(
-                "PATH".to_string(),
-                dir.path().to_string_lossy().into_owned(),
-            )]
-        };
-        // Old helper rejected, supported accepted — and then SWAPPED, so the decision follows
-        // the env value rather than a fixed instance PATH.
-        assert!(
-            provider
-                .checked_version(&env_for(&old), &cwd)
-                .await
-                .is_err(),
-            "an old codex (0.1.0) must be rejected"
+        // Simple absolute PATH: old is rejected as UNSUPPORTED (not a spawn ENOENT).
+        let old_env = vec![("PATH".to_string(), a.path().to_string_lossy().into_owned())];
+        let err = provider.checked_version(&old_env, &cwd).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            "unsupported",
+            "an old codex is unsupported, not a missing CLI: {err:?}"
         );
+        // A relative `bin` + cwd B: B/bin/codex (supported) wins.
+        let rel_env = vec![(
+            "PATH".to_string(),
+            format!("bin:{}", a.path().to_string_lossy().into_owned()),
+        )];
         assert!(
-            provider
-                .checked_version(&env_for(&supported), &cwd)
-                .await
-                .is_ok(),
-            "a supported codex (0.200.0) must pass"
+            provider.checked_version(&rel_env, b.path()).await.is_ok(),
+            "cwd B resolves the relative bin -> B/bin/codex (supported)"
         );
+        // The SAME PATH + cwd A: A/bin is absent, the absolute A/codex (old) is unsupported.
+        let err = provider
+            .checked_version(&rel_env, a.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            "unsupported",
+            "cwd A resolves the absolute A/codex (old): {err:?}"
+        );
+    }
+
+    /// The VERSION preflight must NOT carry the MCP env's generated credentials, while the
+    /// app-server must: a synthetic canary key (invented value, never a real secret) proves the
+    /// split (review of 365dfad5).
+    #[test]
+    fn split_launch_env_keeps_mcp_credentials_out_of_the_version_env() {
+        let instance = vec![("CODEX_HOME".to_string(), "/tmp/codex-home".to_string())];
+        let mut session = std::collections::BTreeMap::new();
+        session.insert("PATH".to_string(), "/session/bin".to_string());
+        let mut mcp = std::collections::BTreeMap::new();
+        mcp.insert("NEXUS_MCP_CANARY".to_string(), "invented-token".to_string());
+        let (version, app) = split_launch_env(&instance, &session, &mcp);
+        let has = |env: &[(String, String)]| env.iter().any(|(n, _)| n == "NEXUS_MCP_CANARY");
         assert!(
-            provider
-                .checked_version(&env_for(&old), &cwd)
-                .await
-                .is_err(),
-            "swapping back to the old env rejects again"
+            !has(&version),
+            "the version env must not carry the MCP credential"
+        );
+        assert!(has(&app), "the app-server env carries it");
+        assert!(
+            version
+                .iter()
+                .any(|(n, v)| n == "PATH" && v == "/session/bin"),
+            "the session PATH is in the version env (same PATH as the app-server)"
         );
     }
 

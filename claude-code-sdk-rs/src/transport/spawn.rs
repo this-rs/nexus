@@ -978,6 +978,38 @@ mod tests {
         );
     }
 
+    /// A RELATIVE launch cwd and a relative `bin` PATH entry: the resolved program is ABSOLUTE
+    /// (the cwd was absolutized), so setting a relative `current_dir` does not double-prefix and
+    /// the tool RUNS (not just an `is_absolute` accessor) — review of 365dfad5.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relative_launch_cwd_runs_the_resolved_tool() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::current_dir().expect("a cwd");
+        let t = tempfile::Builder::new()
+            .prefix("toolchain-relcwd-")
+            .tempdir_in(&base)
+            .expect("a temp under the cwd");
+        std::fs::create_dir_all(t.path().join("bin")).unwrap();
+        let tool = t.path().join("bin").join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\necho REL-CWD-OK\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel = t.path().file_name().unwrap().to_os_string(); // relative to the server cwd
+        let ctx = LaunchContext::from_path(Some("bin".into())).with_cwd(rel.clone());
+        let mut cmd = isolated_command_in("tool", &EnvPolicy::allowlist(), &ctx);
+        assert!(
+            cmd.as_std().get_program().is_absolute(),
+            "the resolution must be absolute (no double prefix)"
+        );
+        cmd.current_dir(rel); // a caller sets a RELATIVE cwd, as Codex/ACP do
+        let out = cmd.output().await.expect("the tool runs");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("REL-CWD-OK"),
+            "the resolved tool ran: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
     /// A RELATIVE `PATH` entry resolves against the LAUNCH cwd (the child runs there), not the
     /// server's process cwd. The launch cwd's `bin/tool` wins over an absolute directory listed
     /// after it — and the adapters pass that cwd (`codex` checked here as the representative).
