@@ -41,8 +41,8 @@ use super::sse::SseDecoder;
 use super::{CompletionRequest, CompletionStream, EndpointProbe, ModelEndpoint};
 use crate::agent::credentials::WipedText;
 use crate::agent::{
-    ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ModelInfo,
-    ProviderError, ProviderHealth, Secret,
+    ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ImageSupportSource,
+    ModelInfo, ProviderError, ProviderHealth, Secret,
 };
 
 /// Anthropic's own API, when no endpoint is configured.
@@ -459,14 +459,21 @@ impl ModelEndpoint for AnthropicEndpoint {
                     .and_then(|l| l.info.supports_images)
                     .unwrap_or(true),
             ),
+            // The Messages API reads images: the catalogue's word when it says
+            // one, else the adapter's own knowledge (never a measurement).
+            images_source: match listed.as_ref().and_then(|l| l.info.supports_images) {
+                Some(_) => ImageSupportSource::Catalog,
+                None => ImageSupportSource::Adapter,
+            },
             checked_at_ms: crate::agent::now_ms(),
         };
         locked(&self.probes).insert(model.to_owned(), (Instant::now(), probe.clone()));
         Ok(probe)
     }
 
-    async fn probe_images(&self, model: &str) -> Option<bool> {
-        self.probe(model).await.ok().and_then(|probe| probe.images)
+    async fn probe_images(&self, model: &str) -> Option<(bool, ImageSupportSource)> {
+        let probe = self.probe(model).await.ok()?;
+        Some((probe.images.unwrap_or(true), probe.images_source))
     }
 }
 

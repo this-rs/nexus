@@ -39,8 +39,8 @@ use super::{
 };
 use crate::agent::credentials::WipedText;
 use crate::agent::{
-    ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ModelInfo,
-    ProviderError, ProviderHealth, Secret, redact_with,
+    ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ImageSupportSource,
+    ModelInfo, ProviderError, ProviderHealth, Secret, redact_with,
 };
 
 /// Largest part of an error body that is read at all.
@@ -133,7 +133,10 @@ pub struct OpenAiEndpoint {
     client: Mutex<Option<(String, Vec<SocketAddr>, Client)>>,
     probes: Mutex<HashMap<String, (Instant, EndpointProbe)>>,
     /// What is known of each model's vision, with the same TTL as the probes.
-    vision: Mutex<HashMap<String, (Instant, Option<bool>)>>,
+    /// The value carries its evidence: `Probed` only for the one-pixel probe,
+    /// `Catalog` for the catalogue — never `Configured` (the declaration is read
+    /// live, not cached).
+    vision: Mutex<HashMap<String, (Instant, Option<(bool, ImageSupportSource)>)>>,
     /// The server refused a request for its `reasoning_effort` (contract v10): a locked
     /// quirk, learned once for the life of the instance, so that no later turn pays a
     /// refused request for it. Learned the same way as the reasoning field name: from
@@ -296,34 +299,47 @@ impl OpenAiEndpoint {
         (at.elapsed() < self.config.probe_ttl).then(|| probe.clone())
     }
 
-    fn cached_vision(&self, model: &str) -> Option<Option<bool>> {
+    fn cached_vision(&self, model: &str) -> Option<Option<(bool, ImageSupportSource)>> {
         let vision = locked(&self.vision);
         let (at, known) = vision.get(model)?;
         (at.elapsed() < self.config.probe_ttl).then_some(*known)
     }
 
-    /// Whether `model` takes images: the catalogue's word (`from_catalogue`),
-    /// else the one-pixel probe when the instance allows it, else the instance's
-    /// declaration. The probe decides only on what it can read: a completion is
-    /// vision, a request refusal that names images is none, and any other failure
-    /// (another 400, 401, 429, 5xx, a timeout) leaves the question open rather
-    /// than answering it wrong.
+    /// Whether `model` takes images, and the evidence behind it: the catalogue's
+    /// word (`Catalog`), else the one-pixel probe when the instance allows it
+    /// (`Probed`), else the instance's declaration (`Configured`). The probe
+    /// decides only on what it can read: a completion is vision, a request
+    /// refusal that names images is none, and any other failure (another 400,
+    /// 401, 429, 5xx, a timeout) leaves the question open rather than answering
+    /// it wrong.
     ///
     /// Only what was ESTABLISHED (catalogue or probe) is cached, with the probe
     /// TTL: an open question is asked again next time (a rate limit does not
     /// become an hour of "unknown"), and the declaration is read live.
-    async fn vision(&self, model: &str, from_catalogue: Option<bool>) -> Option<bool> {
+    async fn vision(
+        &self,
+        model: &str,
+        from_catalogue: Option<bool>,
+    ) -> Option<(bool, ImageSupportSource)> {
         if let Some(known) = self.cached_vision(model) {
             return known;
         }
-        let mut known = from_catalogue;
+        let mut known = from_catalogue.map(|images| (images, ImageSupportSource::Catalog));
         if known.is_none() && self.config.quirks.vision_probe {
-            known = self.probe_vision(model).await;
+            known = self
+                .probe_vision(model)
+                .await
+                .map(|images| (images, ImageSupportSource::Probed));
         }
         if known.is_some() {
             locked(&self.vision).insert(model.to_string(), (Instant::now(), known));
         }
-        known.or(self.config.quirks.vision)
+        known.or_else(|| {
+            self.config
+                .quirks
+                .vision
+                .map(|images| (images, ImageSupportSource::Configured))
+        })
     }
 
     async fn probe_vision(&self, model: &str) -> Option<bool> {
@@ -601,14 +617,17 @@ impl ModelEndpoint for OpenAiEndpoint {
             parallel_tools: self.config.quirks.explicit_parallel_tool_calls,
             reasoning_field: locked(&field).map(str::to_string),
             context_window,
-            images,
+            images: images.map(|(images, _)| images),
+            images_source: images
+                .map(|(_, source)| source)
+                .unwrap_or(ImageSupportSource::Unknown),
             checked_at_ms: crate::agent::now_ms(),
         };
         locked(&self.probes).insert(model.to_string(), (Instant::now(), probe.clone()));
         Ok(probe)
     }
 
-    async fn probe_images(&self, model: &str) -> Option<bool> {
+    async fn probe_images(&self, model: &str) -> Option<(bool, ImageSupportSource)> {
         if let Some(known) = self.cached_vision(model) {
             return known;
         }
@@ -619,6 +638,10 @@ impl ModelEndpoint for OpenAiEndpoint {
                 .and_then(|info| info.supports_images)
         });
         self.vision(model, from_catalogue).await
+    }
+
+    fn declared_vision(&self) -> Option<bool> {
+        self.config.quirks.vision
     }
 }
 
