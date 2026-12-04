@@ -31,7 +31,7 @@ use super::wire::{self, Frame, RpcError};
 use crate::agent::{ProviderError, redact};
 use crate::providers::claude_code::cancel;
 use crate::providers::lines::{BoundedLines, Line, too_long_error};
-use crate::transport::spawn::{EnvPolicy, isolated_command};
+use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// What the reader hands the session.
 #[derive(Debug)]
@@ -124,8 +124,14 @@ pub fn spawn_error(error: &std::io::Error, program: &std::path::Path) -> Provide
 }
 
 /// Builds the command of a launch: the single launcher, then explicit variables.
+///
+/// A bare `launch.program` (`codex`) is resolved against the `PATH` the launch sets — the
+/// operator's, from `env_set` — not the server's inherited one: the binary that runs is
+/// the one the session's environment selects, so a `codex` the operator pointed at wins
+/// over a homonym the server happened to have earlier in its own `PATH`.
 pub fn command(launch: &Launch) -> tokio::process::Command {
-    let mut cmd = isolated_command(&launch.program, &launch.env_policy);
+    let context = LaunchContext::from_env(launch.env.iter().map(|(name, value)| (name, value)));
+    let mut cmd = isolated_command_in(&launch.program, &launch.env_policy, &context);
     cmd.args(&launch.args).current_dir(&launch.cwd);
     for (name, value) in &launch.env {
         cmd.env(name, value);

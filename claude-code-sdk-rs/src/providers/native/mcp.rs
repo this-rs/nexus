@@ -45,7 +45,7 @@ use tokio::sync::oneshot;
 use crate::agent::{EnvSpec, McpServerSpec, ProviderError, redact};
 use crate::model::{DnsResolver, EndpointGuard, ImagePart, SseDecoder};
 use crate::providers::lines::{BoundedLines, Line, too_long_error};
-use crate::transport::spawn::{EnvPolicy, isolated_command};
+use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// Protocol revision announced at `initialize`.
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -586,7 +586,11 @@ impl StdioInner {
         if let Some(home) = &launch.home {
             policy = policy.with_home(home);
         }
-        let mut cmd = isolated_command(command, &policy);
+        let mut cmd = isolated_command_in(
+            command,
+            &policy,
+            &LaunchContext::from_env(launch.env.set.iter().chain(server_env.iter())),
+        );
         cmd.args(args)
             .current_dir(&launch.cwd)
             .envs(&launch.env.set)
