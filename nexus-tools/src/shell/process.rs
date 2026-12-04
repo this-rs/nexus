@@ -74,12 +74,26 @@ pub const INHERITABLE_TOOLING_ENV: &[&str] = &[
 pub struct InvalidInheritedVariable;
 
 /// What the child may see of the host environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnvPolicy {
     /// Host variables passed through by name. Everything else is dropped.
     pub inherit: Vec<String>,
     /// Variables set explicitly.
     pub set: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for EnvPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Explicit credentials and proxy values may be present. Names are useful for
+        // diagnostics; values must never become part of a policy or ShellConfig dump.
+        f.debug_struct("EnvPolicy")
+            .field("inherit", &self.inherit)
+            .field(
+                "set_names",
+                &self.set.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Default for EnvPolicy {
@@ -399,6 +413,30 @@ mod tests {
             policy.build(std::iter::empty(), Path::new("/isolated")),
             [("HOME".to_owned(), "/isolated".to_owned())]
         );
+    }
+
+    #[test]
+    fn debugging_the_policy_never_discloses_explicit_context_values() {
+        let mut policy = EnvPolicy::default().with_host_credentials(
+            Some("/fixture-private-home/.gitconfig".into()),
+            Some("fixture-host-credential-canary".into()),
+        );
+        policy.set.push((
+            "HTTPS_PROXY".into(),
+            "https://fixture-user:fixture-password@proxy.invalid".into(),
+        ));
+        let debug = format!("{policy:?}");
+        for name in ["GIT_CONFIG_GLOBAL", "GH_TOKEN", "HTTPS_PROXY"] {
+            assert!(debug.contains(name));
+        }
+        for forbidden in [
+            "fixture-private-home",
+            "fixture-host-credential-canary",
+            "fixture-user",
+            "fixture-password",
+        ] {
+            assert!(!debug.contains(forbidden));
+        }
     }
 
     /// The explicit host-credential variables reach the command, and `HOME` stays its own.
