@@ -2422,15 +2422,48 @@ async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
     let _ = session.close().await;
 }
 
-/// HOOKS-PARITE: once `session/prompt` may have been WRITTEN, abandoning `send_turn`
-/// must not free the slot; its terminal releases it.
+/// HOOKS-PARITE: an abandoned `send_turn` keeps the slot while the deferred
+/// `session/prompt` answer is outstanding, and the ownership is released only by its
+/// owner: the next admission is a REAL second turn, with no `START-CTX` replay.
 #[tokio::test]
-async fn an_abandoned_send_keeps_the_slot_until_the_turn_ends() {
+async fn an_abandoned_send_keeps_the_slot_until_its_owner_resolves() {
     let staging = Staging::new();
+    for piece in ["prelude.jsonl", "handshake.jsonl", "turn1_start.jsonl"] {
+        let _ = std::fs::copy(
+            sessions_dir().join(piece),
+            staging.cwd.path().join(piece),
+        );
+    }
+    let gate = staging.cwd.path().join("reply-now");
+    let wait = format!(r#"{{"op":"wait_file","path":"{}"}}"#, gate.display());
+    let custom = staging.cwd.path().join("deferred_two_turns.jsonl");
+    std::fs::write(
+        &custom,
+        [
+            r#"{"op":"include","file":"prelude.jsonl"}"#.to_owned(),
+            r#"{"op":"include","file":"turn1_start.jsonl"}"#.to_owned(),
+            wait,
+            r#"{"op":"reply","to":"p1","result":{"stopReason":"end_turn"}}"#.to_owned(),
+            r#"{"op":"expect","method":"session/prompt","reply":{"stopReason":"end_turn"}}"#.to_owned(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .expect("the transcript is written");
+    let hooks = Arc::new(LifecycleHooks {
+        session_context: Some("START-CTX".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.env.set.insert(
+        "FAKE_ACP_TRANSCRIPT".to_owned(),
+        custom.display().to_string(),
+    );
+    spec.hooks = Some(hooks.clone());
     let session = staging
         .learned_provider()
         .await
-        .open(staging.spec("interruption_en_flux"))
+        .open(spec)
         .await
         .expect("the session opens");
     let sending = {
@@ -2445,46 +2478,36 @@ async fn an_abandoned_send_keeps_the_slot_until_the_turn_ends() {
     }
     assert!(
         !staging.requests("session/prompt").is_empty(),
-        "the prompt reached the agent before the caller abandoned it"
+        "the prompt reached the agent"
     );
     sending.abort();
     let _ = sending.await;
 
-    let second = tokio::time::timeout(
+    let early = tokio::time::timeout(
         Duration::from_secs(5),
-        session.send_turn(TurnInput::text("again")),
+        session.send_turn(TurnInput::text("too early")),
     )
     .await
-    .expect("send_turn answers without waiting for the abandoned turn");
+    .expect("send_turn answers");
     assert!(
-        matches!(second, Err(ProviderError::TurnInProgress)),
-        "a dispatched turn must still hold the slot"
+        matches!(early, Err(ProviderError::TurnInProgress)),
+        "an unanswered prompt still holds the slot"
     );
 
-    let _ = session.interrupt(InterruptScope::Turn).await;
-    let mut freed = false;
-    for _ in 0..400 {
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(2),
-            session.send_turn(TurnInput::text("after")),
-        )
-        .await;
-        match attempt {
-            Ok(Err(ProviderError::TurnInProgress)) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            },
-            _ => {
-                freed = true;
-                break;
-            },
-        }
-    }
-    assert!(freed, "the slot must be released by the turn's terminal");
+    std::fs::write(&gate, b"go").expect("the gate is written");
+    // The owner resolves, and a REAL second turn is admitted with a clean context.
+    let second = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(matches!(done(&second), AgentEvent::Done { .. }), "{second:?}");
+    let prompts = staging.requests("session/prompt");
+    assert_eq!(prompts.len(), 2, "one prompt per admission: {prompts:?}");
+    let texts = text_blocks(&prompts[1]["params"]["prompt"]);
+    assert!(
+        !texts.contains(&"START-CTX"),
+        "the context is not replayed: {texts:?}"
+    );
     let _ = session.close().await;
 }
 
-/// HOOKS-PARITE: a cancel never precedes the prompt it cancels, and it is actually sent
-/// (a silent drop is not a pass). The record proves the prompt first, the cancel second.
 #[tokio::test]
 async fn a_cancel_never_precedes_the_prompt_it_cancels() {
     let staging = Staging::new();
