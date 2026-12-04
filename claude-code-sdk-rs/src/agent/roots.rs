@@ -475,16 +475,22 @@ mod tests {
         let bench = Bench::new();
         let target = bench.child("real-target");
         let link = bench.link("chosen-link", &target);
+        // The pair names the link by its REAL absolute path: the matcher compares `Path` values,
+        // so a bare "/chosen-link" could never match (measured: the first version of this test
+        // asserted a pair the matcher refuses by construction).
+        let link_str = link.to_string_lossy().into_owned();
         let target_str = target.to_string_lossy().into_owned();
 
         assert!(is_recognized_system_alias(
             &link,
-            &[("/chosen-link", target_str.as_str())]
+            &[(link_str.as_str(), target_str.as_str())]
         ));
+        // Same name, wrong target: not the system's link.
         assert!(!is_recognized_system_alias(
             &link,
-            &[("/chosen-link", "/somewhere/else")]
+            &[(link_str.as_str(), "/somewhere/else")]
         ));
+        // Right target, another name: not this link.
         assert!(!is_recognized_system_alias(
             &link,
             &[("/home", target_str.as_str())]
