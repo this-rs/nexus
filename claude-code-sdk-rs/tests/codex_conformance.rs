@@ -1686,6 +1686,66 @@ impl SessionHooks for LifecycleHooks {
     }
 }
 
+/// A first prompt callback with NO release path. Its drop witness distinguishes
+/// preemption from the hook timeout or a callback the test quietly let finish.
+struct NeverAnswerFirstPrompt {
+    entered: tokio::sync::Semaphore,
+    prompts: AtomicU32,
+    dropped: AtomicU32,
+}
+
+impl NeverAnswerFirstPrompt {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            prompts: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+        }
+    }
+}
+
+struct PendingPromptDrop<'a>(&'a AtomicU32);
+
+impl Drop for PendingPromptDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SessionHooks for NeverAnswerFirstPrompt {
+    async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
+        if self.prompts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _drop_witness = PendingPromptDrop(&self.dropped);
+            self.entered.add_permits(1);
+            return std::future::pending::<HookReply>().await;
+        }
+        HookReply::none()
+    }
+}
+
+/// Drive the OWNED send future until the never-returning callback has entered.
+/// No task is spawned/detached; dropping the Box::pin below really drops send_turn.
+async fn wait_for_never_answering_hook<F>(
+    hooks: &NeverAnswerFirstPrompt,
+    sending: std::pin::Pin<&mut F>,
+) where
+    F: std::future::Future<Output = Result<EventStream, ProviderError>>,
+{
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            permit = hooks.entered.acquire() => {
+                permit.expect("the entry semaphore stays open").forget();
+            }
+            _ = sending => panic!("send_turn returned before the pending callback entered"),
+        }
+    })
+    .await
+    .expect("the first prompt hook enters under a deadline");
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 0);
+}
+
 /// HOOKS-PARITE: a blocked `user_prompt_submit` ends the turn **before**
 /// `turn/start`. The fake is the witness: it records every request it receives, and
 /// none of them is a turn.
@@ -1874,6 +1934,167 @@ async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
         "still no turn/start"
     );
     let _ = session.close().await;
+}
+
+/// Unlike the older semaphore test, the callback is NEVER released. An interrupt
+/// must drop it and finish the reserved stream before the adapter's 30s hook timeout.
+/// This is a fake-process timing oracle, not a real provider/account measurement.
+#[tokio::test]
+async fn an_interrupt_preempts_a_prompt_hook_that_never_returns() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    assert!(staging.requests("turn/start").is_empty());
+    assert!(staging.requests("turn/interrupt").is_empty());
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.interrupt(InterruptScope::TurnOnly),
+    )
+    .await
+    .expect("interrupt itself must not wait for the pending callback")
+    .expect("interrupt");
+    let stream = match tokio::time::timeout(Duration::from_secs(2), sending.as_mut()).await {
+        Ok(result) => result.expect("interruption returns the reserved stream, not Closed/Timeout"),
+        Err(_) => {
+            // On the expected pre-fix failure, drop our OWN future before closing the
+            // fake. Never detach a task or leave the callback alive after a red test.
+            drop(sending);
+            tokio::time::timeout(Duration::from_secs(5), session.close())
+                .await
+                .expect("the fake closes after the owned future is dropped")
+                .expect("close");
+            panic!("interrupt did not preempt the never-returning prompt hook within 2s");
+        },
+    };
+    drop(sending);
+    let events = tokio::time::timeout(Duration::from_secs(2), collect(stream))
+        .await
+        .expect("the interrupted reserved stream terminates promptly");
+    assert_eq!(
+        hooks.dropped.load(Ordering::SeqCst),
+        1,
+        "the callback future was dropped"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Interrupted,
+                num_turns: 0,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "the interrupted pre-dispatch turn has a real, non-error terminal: {events:?}"
+    );
+    assert!(
+        staging.requests("turn/start").is_empty(),
+        "no dispatch for the interrupted prompt"
+    );
+    assert!(
+        staging.requests("turn/interrupt").is_empty(),
+        "no cancel can precede a dispatch"
+    );
+
+    let next = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(
+        next.iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&next),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "a real second turn must complete, not merely be admitted: {next:?}"
+    );
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        staging.requests("turn/start").len(),
+        1,
+        "only the second turn was dispatched"
+    );
+    assert!(staging.requests("turn/interrupt").is_empty());
+    session.close().await.expect("close");
+}
+
+/// Abandon the OWNED future while the callback is pending and before any write.
+/// This proves pre-dispatch RAII only; it does NOT claim an abandoned wire write,
+/// stdin backpressure, a discarded returned EventStream, or post-send ownership.
+#[tokio::test]
+async fn dropping_send_turn_during_a_never_returning_hook_releases_the_slot() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    assert!(staging.requests("turn/start").is_empty());
+    drop(sending);
+    assert_eq!(
+        hooks.dropped.load(Ordering::SeqCst),
+        1,
+        "drop reaches the pending callback"
+    );
+    assert!(
+        staging.requests("turn/start").is_empty(),
+        "drop before dispatch writes no prompt"
+    );
+    assert!(
+        staging.requests("turn/interrupt").is_empty(),
+        "drop alone is not a wire cancel"
+    );
+
+    let next = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(
+        next.iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&next),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "drop releases the reservation for a real second completed turn: {next:?}"
+    );
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(staging.requests("turn/start").len(), 1);
+    assert!(staging.requests("turn/interrupt").is_empty());
+    session.close().await.expect("close");
 }
 
 /// HOOKS-PARITE: an `interrupt` that lands while `user_prompt_submit` runs ends the
