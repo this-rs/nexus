@@ -805,6 +805,18 @@ impl LocalCliContext {
         let cwd = context.cwd().map(Path::to_path_buf).ok_or_else(|| {
             SdkError::ConfigError("Claude instance health_context requires an explicit cwd".into())
         })?;
+        if !cwd.is_absolute() {
+            return Err(SdkError::ConfigError(
+                "health_context_cwd_not_absolute".into(),
+            ));
+        }
+        if !cwd.is_dir() {
+            return Err(SdkError::ConfigError(
+                "health_context_cwd_not_directory".into(),
+            ));
+        }
+        // This is a preflight check, not a TOCTOU guarantee: filesystem changes
+        // after it remain possible. Do not canonicalize or adopt another cwd.
         Ok(Self {
             lookup: context.clone().with_cwd(&cwd),
             cwd,

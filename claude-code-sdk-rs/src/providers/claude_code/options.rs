@@ -55,7 +55,9 @@ pub struct ClaudeCodeConfig {
     /// does not attest every future session directory. `None` keeps the historical
     /// host-context probe. Ignored for a remote instance or custom client factory.
     /// An explicit context must pin its cwd with [`LaunchContext::with_cwd`];
-    /// an incomplete context is refused rather than guessed from a later cwd.
+    /// that cwd must be absolute and an existing directory at the preflight check.
+    /// An incomplete/invalid context is refused, not guessed from a later cwd.
+    /// This does not guarantee that the filesystem remains unchanged after checking.
     pub health_context: Option<LaunchContext>,
     /// Write the MCP configuration to a private file instead of the command
     /// line. Default `true`.

@@ -359,15 +359,106 @@ fn provider(configured: Option<String>, path: &str, cwd: &Path) -> Arc<dyn Agent
 
 #[tokio::test]
 async fn an_explicit_health_context_without_cwd_is_refused_before_any_process() {
+    use nexus_claude::transport::spawn::LaunchContext;
+    let name = "an_explicit_health_context_without_cwd_is_refused_before_any_process";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return isolate(name, name).await;
+    }
+    assert_invalid_health_cwd(
+        &root(),
+        LaunchContext::from_path(Some("/unused/bin".into())),
+        "health_context requires an explicit cwd",
+    )
+    .await;
+}
+
+async fn assert_invalid_health_cwd(
+    root: &Path,
+    context: nexus_claude::transport::spawn::LaunchContext,
+    reason: &str,
+) {
     use nexus_claude::agent::HealthStatus;
     use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
-    use nexus_claude::transport::spawn::LaunchContext;
+    let program = root.join("shared/existing-claude");
+    let marker = root.join("invalid-cwd-cli-ran");
+    executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf 'executed\\n' >> {}\nprintf '9.9.9 (Claude Code)\\n'\n",
+            quote(&marker),
+        ),
+    );
+    assert!(program.is_absolute() && program.is_file());
     let mut config = ClaudeCodeConfig::default();
-    config.cli_path = Some(PathBuf::from("must-not-be-looked-up"));
-    config.health_context = Some(LaunchContext::from_path(Some("/unused/bin".into())));
+    config.cli_path = Some(program);
+    config.health_context = Some(context);
     let health = ClaudeCodeProvider::new(config).health().await;
     assert_eq!(health.status, HealthStatus::Unavailable);
     assert!(
-        matches!(health.error, Some(ProviderError::Protocol { ref detail }) if detail.contains("health_context requires an explicit cwd"))
+        matches!(health.error, Some(ProviderError::Protocol { ref detail }) if detail.contains(reason))
     );
+    assert!(health.version.is_none());
+    assert!(
+        !marker.exists(),
+        "invalid cwd must be refused before the CLI runs"
+    );
+}
+
+#[tokio::test]
+async fn an_absent_health_cwd_is_unavailable_not_ok_without_a_version() {
+    use nexus_claude::transport::spawn::LaunchContext;
+    let name = "an_absent_health_cwd_is_unavailable_not_ok_without_a_version";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return isolate(name, name).await;
+    }
+    let root = root();
+    let absent = root.join("cwd-that-does-not-exist");
+    assert!(absent.is_absolute() && !absent.exists());
+    assert_invalid_health_cwd(
+        &root,
+        LaunchContext::from_path(Some("/usr/bin:/bin".into())).with_cwd(absent),
+        "health_context_cwd_not_directory",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_as_health_cwd_is_unavailable_before_the_cli_runs() {
+    use nexus_claude::transport::spawn::LaunchContext;
+    let name = "a_file_as_health_cwd_is_unavailable_before_the_cli_runs";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return isolate(name, name).await;
+    }
+    let root = root();
+    let file = root.join("not-a-directory");
+    std::fs::write(&file, "fixture").unwrap();
+    assert!(file.is_absolute() && file.is_file());
+    assert_invalid_health_cwd(
+        &root,
+        LaunchContext::from_path(Some("/usr/bin:/bin".into())).with_cwd(file),
+        "health_context_cwd_not_directory",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_health_cwd_that_could_not_be_absolutized_is_refused() {
+    use nexus_claude::transport::spawn::LaunchContext;
+    let name = "a_health_cwd_that_could_not_be_absolutized_is_refused";
+    if std::env::var(CHILD).as_deref() != Ok(name) {
+        return isolate(name, name).await;
+    }
+    let root = root();
+    // This ONLY affects the dedicated child test. Removing its current directory
+    // makes with_cwd's absolutization fail, leaving the public relative state
+    // representable without mutating the parallel runner's global cwd/env.
+    std::fs::remove_dir(root.join("service/bin")).unwrap();
+    std::fs::remove_dir(root.join("service")).unwrap();
+    assert!(std::env::current_dir().is_err());
+    assert_invalid_health_cwd(
+        &root,
+        LaunchContext::from_path(Some("/usr/bin:/bin".into())).with_cwd("relative"),
+        "health_context_cwd_not_absolute",
+    )
+    .await;
 }
