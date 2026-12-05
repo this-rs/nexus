@@ -147,6 +147,35 @@ pub(crate) async fn get_cli_version_with_policy(
     read_cli_version(super::spawn::isolated_command(cli_path, policy)).await
 }
 
+/// A local INSTANCE health probe, not a promise about every future session cwd.
+/// Reuse the session resolver and preflight with only the explicitly captured
+/// PATH/cwd. No session environment, MCP credentials, download or login is used.
+pub(crate) async fn get_cli_version_in(
+    cli_path: Option<&Path>,
+    policy: &super::spawn::EnvPolicy,
+    context: &super::spawn::LaunchContext,
+) -> Result<Option<SemVer>> {
+    let local = LocalCliContext::for_health(context)?;
+    let options = ClaudeCodeOptions {
+        cli_path: cli_path.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let path = match (cli_path, resolve_cli_path_in(&options, Some(&local))) {
+        (Some(path), Err(SdkError::ConfigError(_))) => {
+            return Err(SdkError::CliNotFound {
+                searched_paths: path.display().to_string(),
+            });
+        },
+        (_, result) => result?,
+    };
+    if !path.is_file() {
+        return Err(SdkError::CliNotFound {
+            searched_paths: path.display().to_string(),
+        });
+    }
+    Ok(read_cli_version(local.command(&path, policy)).await)
+}
+
 /// A session preflight gets ONLY its frozen PATH/cwd, not `options.env`: that map
 /// can contain MCP credentials. In particular an `env node` shim must find the same
 /// interpreter during `--version` and the real launch.
@@ -770,6 +799,20 @@ struct LocalCliContext {
 }
 
 impl LocalCliContext {
+    fn for_health(context: &super::spawn::LaunchContext) -> Result<Self> {
+        // An explicitly configured instance probe needs an explicit scope. Do
+        // not adopt a later process cwd when the supplied context has none.
+        let cwd = context.cwd().map(Path::to_path_buf).ok_or_else(|| {
+            SdkError::ConfigError("Claude instance health_context requires an explicit cwd".into())
+        })?;
+        Ok(Self {
+            lookup: context.clone().with_cwd(&cwd),
+            cwd,
+            // Even a captured NO-PATH is explicit: never inherit a later host PATH.
+            explicit_path_env: true,
+        })
+    }
+
     fn for_options(options: &ClaudeCodeOptions) -> Option<Self> {
         if options.remote.is_some() {
             return None;

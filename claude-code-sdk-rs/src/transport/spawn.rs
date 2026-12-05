@@ -440,6 +440,12 @@ impl LaunchContext {
         self.path.as_deref()
     }
 
+    /// The optional working directory pinned with [`Self::with_cwd`]. Internal
+    /// probes use the same coordinate rather than resolving under a later cwd.
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
     /// The launch cwd (already absolutized by [`Self::with_cwd`]). Test-only.
     #[cfg(test)]
     pub(crate) fn cwd_for_test(&self) -> Option<&Path> {
