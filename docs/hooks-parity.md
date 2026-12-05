@@ -6,30 +6,86 @@ l'adaptateur compose lui-même**. Un point n'est pas « impossible » parce qu'a
 l'annonce : il est servi dès que l'adaptateur écrit lui-même la requête où le callback s'applique
 (`turn/start`, `session/prompt`, la demande de permission).
 
-## Prompt preemption candidate (05/12/2026)
+## Préemption du prompt — mesure locale du 05/12/2026
 
-The fake-only baseline `6769142d` actually reproduced the missing preemption in both
-Codex and ACP: each selected pair ran one causal failure (the never-returning prompt
-hook still held `send_turn` after two seconds) and one successful owned-future-drop
-control. The callback had no release path. Parent proof `9c113f59` and separate native
-exit receipt `a79b9f25` preserve that negative result; no real provider/account was used.
-Cargo's stable fake binary path is feature-dependent: phase-specific artifacts were
-reconciled separately (`08787ef0`), not described as an immutable fake bundle.
+Le témoin fake-only `6769142d` a réellement reproduit le défaut dans Codex **et** ACP :
+chaque paire sélectionnée a produit un échec causal (le hook qui ne répond jamais
+retenait encore `send_turn` après deux secondes) et un contrôle d'abandon de future
+réussi. Le callback n'avait aucun chemin de libération. La preuve `9c113f59` et le
+reçu natif séparé `a79b9f25` conservent ce négatif ; aucun provider réel n'a été appelé.
+Les quatre fonctions de test sont conservées octet pour octet dans le correctif.
 
-This candidate adds a fresh sticky watch signal for each accepted pre-dispatch
-reservation. `interrupt` and `close` wake the pending callback; the existing state/seq
-and dispatch gate remains authoritative for `Interrupted` versus `Closed`. No watch
-borrow, state mutex or RPC/wire gate is held across the hook wait. Once `Writing`
-begins, the existing owner and unknown-outcome rules are unchanged. The late Codex
-model/image gate and consumption of first-turn contexts are unchanged.
+Le source `d31382aa7234b17730cf83cce1f465d96b29d4eb` (arbre `77276dd2`) crée un signal
+watch sticky **neuf par réservation prédispatch/seq**. `interrupt` et `close` réveillent
+le callback en attente ; la gate d'état/seq existante reste l'autorité pour choisir
+`Interrupted` ou `Closed`. Aucun emprunt watch, mutex d'état ou verrou RPC n'est gardé
+pendant l'attente du hook. Après le début de `Writing`, ownership et règles d'issue
+inconnue ne changent pas ; la gate tardive modèle/images Codex et la consommation
+du contexte de premier tour sont inchangées.
 
-**Source only, not yet validated:** the four measured baseline tests remain byte-exact;
-the candidate also adds bounded close and already-published-stop witnesses. Positive
-execution, full conformance, Clippy and CI still require separate validation. No new
-hook capability is enabled: the five synchronous Codex/ACP points remain unported.
-The near-simultaneous blocking reply versus interrupt race, real post-send abandonment /
-ACP stdin backpressure, remote execution and the whole timing matrix remain separate
-proof obligations in step `1df3179d`; this patch does not claim to resolve them.
+### Résultats effectivement mesurés sur ce source, pas un total CI
+
+Six commandes Cargo0, dans une enveloppe HOME/CODEX_HOME/XDG temporaire fermée avec
+CLI gardiens et faux exécutables Cargo explicites. Le pilote natif a terminé avec0
+(reçu séparé), les six groupes créés ont disparu naturellement sans signal, et les
+14 empreintes source/contrôles et le lock sont restés identiques.
+
+| Phase | Passés | Échecs | Ignorés | Filtrés |
+|---|---:|---:|---:|---:|
+| Codex focalisé : interruption, abandon, fermeture | 3 | 0 | 0 | 43 |
+| ACP focalisé : interruption, abandon, fermeture | 3 | 0 | 0 | 48 |
+| Signal sticky déjà publié, deux unités | 2 | 0 | 0 | 1277 |
+| Codex conformance entière | 46 | 0 | 0 | 0 |
+| ACP conformance entière | 51 | 0 | 0 | 0 |
+| Bibliothèque SDK, toutes features | 1277 | 0 | 2 | 0 |
+
+Ces phases **se recouvrent** : ne pas additionner leurs compteurs en un total unique.
+Les deux ignorés historiques sont conservés par nom :
+`cli_download::tests::test_check_latest_npm_version_network` et
+`message_parser::tests::test_reparsing_own_output_should_preserve_all_blocks`.
+Les trois premières cohortes ont réellement compilé cette copie privée ; les trois
+suivantes ont réutilisé les mêmes harness par hash, pas une compilation revendiquée
+à tort. Dix copies exclusives immédiates des harness/fakes sont conservées par phase
+avant toute reconstruction liée aux features : **ce n'est pas un bundle immuable**.
+
+Preuve positive : `2a3a426525abaaf632200d5b283c6caf0595b5852d9f208480b2b111d310f0a4` ;
+reçu natif : `dbd4f9dbb2a96f318308eebf027cf6421277751a38da9da939d3fe072c90acdd`.
+Le catalogue exact et les journaux liés sont gardés avec ce relevé dans le suivi
+HOOKS-PARITE, tâche `e9254d34-99da-41ac-8b8d-cfa72ba14791`, étape
+`1df3179d-dce1-4f43-af82-d9869eb653b3`.
+
+### Commandes Cargo du relevé
+
+Les commandes ci-dessous sont les argv exécutés **par le pilote dans son enveloppe
+fermée** (lock approuvé, offline, Rust1.95, deux jobs). Elles ne remplacent ni les
+contrôles de source/slot/quarantaine ni l'archivage des artefacts par phase.
+
+```sh
+prompt_cases=(
+  an_interrupt_preempts_a_prompt_hook_that_never_returns
+  dropping_send_turn_during_a_never_returning_hook_releases_the_slot
+  closing_a_session_preempts_a_prompt_hook_that_never_returns
+)
+cargo test -p nexus-claude --locked --offline --features testkit,provider-codex \
+  --test codex_conformance -- "${prompt_cases[@]}" --exact --show-output --test-threads=1
+cargo test -p nexus-claude --locked --offline --features testkit,provider-acp \
+  --test acp_conformance -- "${prompt_cases[@]}" --exact --show-output --test-threads=1
+cargo test -p nexus-claude --locked --offline --all-features --lib -- \
+  providers::codex::session::prompt_stop_tests::a_stop_published_before_waiting_is_not_lost \
+  providers::acp::session::prompt_stop_tests::a_stop_published_before_waiting_is_not_lost \
+  --exact --show-output --test-threads=1
+cargo test -p nexus-claude --locked --offline --features testkit,provider-codex --test codex_conformance
+cargo test -p nexus-claude --locked --offline --features testkit,provider-acp --test acp_conformance
+cargo test -p nexus-claude --locked --offline --all-features --lib
+```
+
+La mesure est **locale et fake-only** : elle ne remplace pas fmt/Clippy/docs stricts,
+index/drift de diagrammes, hook de publication ni une CI au head publié exact.
+Aucune nouvelle capacité n'est activée : les cinq points synchrones Codex/ACP restent
+non portés. La course réponse bloquante contre interruption quasi simultanée,
+l'abandon réel post-send / contrepression stdin ACP, l'exécution distante et toute la
+matrice de timing restent des obligations distinctes de l'étape `1df3179d`. Aucun
+tour de modèle, compte, image, SSH ou parité globale n'est attesté par ce relevé.
 
 ## 0. Ce qu'est un « hook » ici, et les trois points du graphe
 
@@ -49,12 +105,12 @@ c'est une observation.
 | Point | `claude_code` | `natif` | `codex` | `acp` |
 |---|---|---|---|---|
 | `before_tool` | `PreToolUse`, avant exécution (block/inject/replace) | boucle : avant la politique | **non servi** — `item/started` est une annonce non acquittée ; l'approbation est une **permission** (sous-ensemble, allow/deny) | **non servi** — `tool_call` est une annonce ; `session/request_permission` est une **permission** |
-| `after_tool` | `PostToolUse`, dans le tour | boucle | **non servi** — aucun canal intra-tour (`item/completed` annonce) | **non servi** — aucun canal intra-tour (`tool_call_update`) |
-| `before_compaction` | `PreCompact` | boucle | **non servi** — `contextCompaction` annonce, sans canal d'instruction | **non servi** — ACP ne porte pas la compaction |
+| `after_tool` | `PostToolUse`, dans le tour | boucle | **non servi** — `item/completed` observé, sans réinjection intra-tour portée | **non servi** — `tool_call_update` observé, sans callback synchrone porté |
+| `before_compaction` | `PreCompact` | boucle | **non servi** — `contextCompaction` observé, callback d'instruction non porté | **non servi** — aucune compaction portée par l'adaptateur |
 | `session_start` | `SessionStart` | harnais, avant le premier tour | **servi** — `session_start` à l'ouverture ; son contexte ouvre le premier `turn/start` | **servi** — idem, bloc texte de tête du premier `session/prompt` |
 | `user_prompt_submit` | `UserPromptSubmit` | harnais, avant la requête | **servi** — avant `turn/start` ; `block` ⇒ `prompt_blocked` + `done { num_turns: 0 }`, **aucune** requête | **servi** — avant `session/prompt`, mêmes effets |
 | `before_stop` | `Stop` | boucle | **non servi** — voir §4 (proposition : nouveau tour) | **non servi** |
-| `before_subagent_stop` | `SubagentStop` | boucle | **non servi** — livraison des fils enfants NON VÉRIFIÉE | **non servi** — ACP sans sous-agent |
+| `before_subagent_stop` | `SubagentStop` | boucle | **non servi** — livraison des fils enfants NON VÉRIFIÉE | **non servi** — aucun sous-agent livré par l'adaptateur |
 | `notification` | `Notification` | harnais | **servi** — une fois par demande de permission (`permission_prompt`), sans attente | **servi** — idem |
 
 `Capabilities.hooks` reste `none` pour Codex et ACP : il ne gouverne plus que les trois points de
@@ -135,9 +191,12 @@ dès qu'un point est servi (voir §5, dépendance de pin).
 
 ## 4. Ce qui n'est pas prouvé, et les limites restantes
 
-1. Aucun `codex app-server` réel ici (`codex` installé 0.38.0, sans `app-server`) : la colonne Codex
-   est lue du README/`schema` à `rust-v0.130.0` et jouée par `fake_codex`, qui **rejoue** un
-   transcript. Ce qui est prouvé est l'ordre et le contenu des requêtes **que nous émettons**.
+1. Les tests de hooks décrits ici utilisent `fake_codex`, qui **rejoue** des transcripts issus
+   du README/`schema` à `rust-v0.130.0` ; aucun tour de modèle `codex app-server` réel n'y est
+   exécuté. La mention « CLI 0.38.0 sans `app-server` » venait du relevé d'origine de
+   `tests/codex_conformance.rs`, pas d'une mesure de l'hôte actuel. Les mesures locales
+   séparées de la CLI 0.162.1 ne transforment pas ces tests de hooks en essais d'un provider
+   réel. Ce qui est prouvé ici est l'ordre et le contenu des requêtes **que notre adaptateur émet**.
 2. ACP est prouvé contre `fake_acp` et les snapshots de schéma.
 3. `before_stop` : **non servi par choix explicite**. `turn/completed` / `stopReason` arrivent une
    fois le tour fini ; honorer un `block` demanderait d'**ouvrir un nouveau tour** avec
@@ -146,9 +205,11 @@ dès qu'un point est servi (voir §5, dépendance de pin).
    au milieu d'une chaîne) : **proposition soumise**, pas implémentée.
 4. `turn/steer` (injection intra-tour après `item/completed`) : ni implémenté ni mesuré ; mutation
    du préfixe au milieu d'un tour — décision d'architecture.
-5. `before_tool` / `after_tool` / `before_compaction` restent hors de portée des deux protocoles :
-   seule une permission (sous-ensemble, allow/deny) existe avant exécution, et elle ne remplace pas
-   un hook.
+5. `before_tool` / `after_tool` / `before_compaction` ne sont pas portés par nos adaptateurs
+   Codex/ACP et leur surface actuelle. Une demande de permission (sous-ensemble, allow/deny)
+   ne remplace pas un hook synchrone. Cela ne démontre ni une impossibilité des protocoles ni
+   une limite intrinsèque du modèle : un autre portage demande une frontière composée,
+   une décision d'architecture et des mesures propres.
 
 ## 5. Effet côté backend (fait dans ce lot, sans changement de pin)
 
