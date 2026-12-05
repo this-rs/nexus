@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::AcpConfig;
 use super::map::{Ask, MapConfig, MapState, answer_for, auto_answer, mode_id_for, session_answer};
@@ -62,6 +62,30 @@ pub(crate) const OUT_OF_BAND_CAPACITY: usize = 1024;
 /// harness's `NativeConfig::hook_timeout` default: a hook advises, it never holds
 /// the session.
 pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A sticky, reservation-local stop. Sender closure also wakes the waiter so
+/// the caller rechecks its authoritative State (closed/seq/turn/stop).
+/// No watch::Ref escapes this future into the caller's State lock.
+async fn prompt_hook_stopped(mut signal: watch::Receiver<bool>) {
+    drop(signal.wait_for(|stopped| *stopped).await);
+}
+
+#[cfg(test)]
+mod prompt_stop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_published_before_waiting_is_not_lost() {
+        let (signal, _) = watch::channel(false);
+        signal.send_replace(true);
+        // Subscribe AFTER publication: `changed()` alone would wait for ANOTHER
+        // write. The sticky predicate observes the existing true value.
+        let receiver = signal.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), prompt_hook_stopped(receiver))
+            .await
+            .expect("a stop already published before waiting remains observable");
+    }
+}
 
 /// How long `session/set_mode` may take to be answered.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,6 +131,9 @@ pub(crate) struct State {
     prompt_id: Option<i64>,
     turn_seq: u64,
     stop: Option<StopCause>,
+    /// A fresh sticky signal for THIS pre-dispatch reservation. Never reused by
+    /// another seq and never held while the dispatch owner writes an RPC.
+    prompt_stop: Option<watch::Sender<bool>>,
     out_of_band: VecDeque<AgentEvent>,
     out_of_band_dropped: u64,
     out_of_band_taken: bool,
@@ -166,6 +193,7 @@ impl State {
             self.prompt_id = None;
             self.dispatch = Dispatch::Idle;
             self.stop = None;
+            self.prompt_stop = None;
             self.pending.clear();
         }
         out_of_band
@@ -237,6 +265,7 @@ impl Core {
             prompt_id: None,
             turn_seq: 0,
             stop: None,
+            prompt_stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
             out_of_band_taken: false,
@@ -305,22 +334,32 @@ impl Core {
     /// Code's `UserPromptSubmit`, contract v7), before `session/prompt` leaves. A
     /// hook that does not answer in time is skipped (`hook_timeout`) and the turn
     /// goes on: a hook advises, it never holds the session.
-    async fn user_prompt_submit(&self, prompt: &str) -> HookReply {
+    async fn user_prompt_submit(
+        &self,
+        prompt: &str,
+        stop_hook: watch::Receiver<bool>,
+    ) -> HookReply {
         let Some(hooks) = &self.hooks else {
             return HookReply::none();
         };
         let info = PromptInfo::new(prompt);
-        match tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)).await {
-            Ok(reply) => {
-                self.hook_system_message("user_prompt_submit", &reply);
-                reply
-            },
-            Err(_) => {
-                self.notice(
-                    "hook_timeout",
-                    json!({ "provider": "acp", "hook": "user_prompt_submit" }),
-                );
-                HookReply::none()
+        tokio::select! {
+            biased;
+            // A stop already published before the first poll is not lost. The
+            // helper drops its watch::Ref before the caller can relock State.
+            () = prompt_hook_stopped(stop_hook) => HookReply::none(),
+            answer = tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)) => match answer {
+                Ok(reply) => {
+                    self.hook_system_message("user_prompt_submit", &reply);
+                    reply
+                },
+                Err(_) => {
+                    self.notice(
+                        "hook_timeout",
+                        json!({ "provider": "acp", "hook": "user_prompt_submit" }),
+                    );
+                    HookReply::none()
+                },
             },
         }
     }
@@ -371,6 +410,7 @@ impl Core {
             state.dispatch = Dispatch::Idle;
             state.owner_pending = false;
             state.stop = None;
+            state.prompt_stop = None;
             state.pending.clear();
         }
         self.wake.notify_waiters();
@@ -732,6 +772,7 @@ impl Drop for TurnSlot {
         if state.turn_seq == self.seq {
             state.turn = None;
             state.prompt_id = None;
+            state.prompt_stop = None;
         }
     }
 }
@@ -799,7 +840,7 @@ impl AgentSession for AcpSession {
         // emits before blocking must not be thrown away with a dropped receiver.
         let sink = sender.clone();
         let id = self.core.process.next_id();
-        let seq = {
+        let (seq, stop_hook) = {
             let mut state = self.core.lock();
             if state.closed {
                 return Err(ProviderError::Closed);
@@ -811,16 +852,18 @@ impl AgentSession for AcpSession {
             // Recorded before the request leaves: the answer may beat us back.
             state.prompt_id = Some(id);
             state.stop = None;
+            let (stop_sender, stop_hook) = watch::channel(false);
+            state.prompt_stop = Some(stop_sender);
             state.turn_seq += 1;
             state.map.begin_turn();
-            state.turn_seq
+            (state.turn_seq, stop_hook)
         };
         // Releases the reservation if this future is dropped mid-hook (interrupt,
         // cancelled turn, dropped stream).
         let mut slot = TurnSlot::take(Arc::clone(&self.core), seq);
         // Claude Code's `UserPromptSubmit` (contract v7): asked before `session/prompt`
         // leaves. A blocked prompt never sends the request.
-        let submitted = self.core.user_prompt_submit(&prompt).await;
+        let submitted = self.core.user_prompt_submit(&prompt, stop_hook).await;
         if let Some(reason) = submitted.block_reason() {
             // The guard is gone before anything else touches the state; the events go
             // to the stream already reserved, so the hook's own `system_message` keeps
@@ -828,6 +871,7 @@ impl AgentSession for AcpSession {
             {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
+                    state.prompt_stop = None;
                     state.turn = None;
                     state.prompt_id = None;
                 }
@@ -855,6 +899,7 @@ impl AgentSession for AcpSession {
             } else {
                 // The "may be written" mark is taken in THIS lock: an `interrupt()` after
                 // it sees `Writing` and defers its cancel to the dispatch owner.
+                state.prompt_stop = None;
                 state.dispatch = Dispatch::Writing;
                 state.owner_pending = true;
                 (
@@ -868,6 +913,7 @@ impl AgentSession for AcpSession {
             {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
+                    state.prompt_stop = None;
                     state.turn = None;
                     state.prompt_id = None;
                 }
@@ -1061,6 +1107,9 @@ impl AgentSession for AcpSession {
             let running = state.turn.is_some();
             if running {
                 state.stop.get_or_insert(StopCause::Interrupted);
+                if let Some(signal) = &state.prompt_stop {
+                    signal.send_replace(true);
+                }
             }
             (running, state.dispatch, state.turn_seq)
         };
@@ -1170,6 +1219,9 @@ impl AgentSession for AcpSession {
                 return Ok(());
             }
             state.closed = true;
+            if let Some(signal) = state.prompt_stop.take() {
+                signal.send_replace(true);
+            }
             state.pending.clear();
             state.turn.is_some()
         };

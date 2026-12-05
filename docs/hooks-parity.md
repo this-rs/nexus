@@ -6,6 +6,31 @@ l'adaptateur compose lui-même**. Un point n'est pas « impossible » parce qu'a
 l'annonce : il est servi dès que l'adaptateur écrit lui-même la requête où le callback s'applique
 (`turn/start`, `session/prompt`, la demande de permission).
 
+## Prompt preemption candidate (05/12/2026)
+
+The fake-only baseline `6769142d` actually reproduced the missing preemption in both
+Codex and ACP: each selected pair ran one causal failure (the never-returning prompt
+hook still held `send_turn` after two seconds) and one successful owned-future-drop
+control. The callback had no release path. Parent proof `9c113f59` and separate native
+exit receipt `a79b9f25` preserve that negative result; no real provider/account was used.
+Cargo's stable fake binary path is feature-dependent: phase-specific artifacts were
+reconciled separately (`08787ef0`), not described as an immutable fake bundle.
+
+This candidate adds a fresh sticky watch signal for each accepted pre-dispatch
+reservation. `interrupt` and `close` wake the pending callback; the existing state/seq
+and dispatch gate remains authoritative for `Interrupted` versus `Closed`. No watch
+borrow, state mutex or RPC/wire gate is held across the hook wait. Once `Writing`
+begins, the existing owner and unknown-outcome rules are unchanged. The late Codex
+model/image gate and consumption of first-turn contexts are unchanged.
+
+**Source only, not yet validated:** the four measured baseline tests remain byte-exact;
+the candidate also adds bounded close and already-published-stop witnesses. Positive
+execution, full conformance, Clippy and CI still require separate validation. No new
+hook capability is enabled: the five synchronous Codex/ACP points remain unported.
+The near-simultaneous blocking reply versus interrupt race, real post-send abandonment /
+ACP stdin backpressure, remote execution and the whole timing matrix remain separate
+proof obligations in step `1df3179d`; this patch does not claim to resolve them.
+
 ## 0. Ce qu'est un « hook » ici, et les trois points du graphe
 
 Le graphe du PO entre dans le contexte d'un agent par trois callbacks

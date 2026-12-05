@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::CodexConfig;
 use super::map::{Ask, AskKind, MapConfig, MapState, answer_for};
@@ -62,6 +62,30 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// harness's `NativeConfig::hook_timeout` default: a hook advises, it never holds
 /// the session.
 pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A sticky, reservation-local stop. Sender closure also wakes the waiter so
+/// the caller rechecks its authoritative State (closed/seq/turn/stop).
+/// No watch::Ref escapes this future into the caller's State lock.
+async fn prompt_hook_stopped(mut signal: watch::Receiver<bool>) {
+    drop(signal.wait_for(|stopped| *stopped).await);
+}
+
+#[cfg(test)]
+mod prompt_stop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_published_before_waiting_is_not_lost() {
+        let (signal, _) = watch::channel(false);
+        signal.send_replace(true);
+        // Subscribe AFTER publication: `changed()` alone would wait for ANOTHER
+        // write. The sticky predicate observes the existing true value.
+        let receiver = signal.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), prompt_hook_stopped(receiver))
+            .await
+            .expect("a stop already published before waiting remains observable");
+    }
+}
 
 /// Maps a neutral policy mode to the two Codex axes (contract §6): `ask` and
 /// `auto_edits` → `on-request` + `workspace-write`; `plan_only` → `on-request` +
@@ -150,6 +174,9 @@ pub(crate) struct State {
     /// owner resolves, so a late answer can never land on a newer turn.
     owner_pending: bool,
     stop: Option<StopCause>,
+    /// A fresh sticky signal for THIS pre-dispatch reservation. Never reused by
+    /// another seq and never held while the dispatch owner writes an RPC.
+    prompt_stop: Option<watch::Sender<bool>>,
     /// What `session_start` added for the model, delivered with the first turn.
     session_context: Option<String>,
     out_of_band: VecDeque<AgentEvent>,
@@ -191,6 +218,7 @@ impl State {
             self.turn_id = None;
             self.dispatch = Dispatch::Idle;
             self.stop = None;
+            self.prompt_stop = None;
             self.pending.clear();
         }
         out_of_band
@@ -263,6 +291,7 @@ impl Core {
             dispatch: Dispatch::Idle,
             owner_pending: false,
             stop: None,
+            prompt_stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
             out_of_band_taken: false,
@@ -326,22 +355,32 @@ impl Core {
     /// Code's `UserPromptSubmit`, contract v7), before anything of the turn reaches
     /// the provider. A hook that does not answer in time is skipped (`hook_timeout`)
     /// and the turn goes on: a hook advises, it never holds the session.
-    async fn user_prompt_submit(&self, prompt: &str) -> HookReply {
+    async fn user_prompt_submit(
+        &self,
+        prompt: &str,
+        stop_hook: watch::Receiver<bool>,
+    ) -> HookReply {
         let Some(hooks) = &self.hooks else {
             return HookReply::none();
         };
         let info = PromptInfo::new(prompt);
-        match tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)).await {
-            Ok(reply) => {
-                self.hook_system_message("user_prompt_submit", &reply);
-                reply
-            },
-            Err(_) => {
-                self.notice(
-                    "hook_timeout",
-                    json!({ "provider": "codex", "hook": "user_prompt_submit" }),
-                );
-                HookReply::none()
+        tokio::select! {
+            biased;
+            // A stop already published before the first poll is not lost. The
+            // helper drops its watch::Ref before the caller can relock State.
+            () = prompt_hook_stopped(stop_hook) => HookReply::none(),
+            answer = tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)) => match answer {
+                Ok(reply) => {
+                    self.hook_system_message("user_prompt_submit", &reply);
+                    reply
+                },
+                Err(_) => {
+                    self.notice(
+                        "hook_timeout",
+                        json!({ "provider": "codex", "hook": "user_prompt_submit" }),
+                    );
+                    HookReply::none()
+                },
             },
         }
     }
@@ -392,6 +431,7 @@ impl Core {
             state.dispatch = Dispatch::Idle;
             state.owner_pending = false;
             state.stop = None;
+            state.prompt_stop = None;
             state.pending.clear();
         }
         self.wake.notify_waiters();
@@ -782,6 +822,7 @@ impl Drop for TurnSlot {
         if state.turn_seq == self.seq {
             state.turn = None;
             state.turn_id = None;
+            state.prompt_stop = None;
         }
     }
 }
@@ -841,7 +882,7 @@ impl AgentSession for CodexSession {
         let sink = sender.clone();
         // The turn slot is taken BEFORE the hook runs, so a second concurrent
         // `send_turn` is refused here instead of asking the hook twice.
-        let seq = {
+        let (seq, stop_hook) = {
             let mut state = self.core.lock();
             if state.closed {
                 return Err(ProviderError::Closed);
@@ -862,9 +903,11 @@ impl AgentSession for CodexSession {
             state.turn = Some(sender);
             state.turn_id = None;
             state.stop = None;
+            let (stop_sender, stop_hook) = watch::channel(false);
+            state.prompt_stop = Some(stop_sender);
             state.turn_seq += 1;
             state.map.begin_turn();
-            state.turn_seq
+            (state.turn_seq, stop_hook)
         };
         // Releases the reservation if this future is dropped mid-hook (interrupt,
         // cancelled turn, dropped stream): the session must not stay in
@@ -872,7 +915,7 @@ impl AgentSession for CodexSession {
         let mut slot = TurnSlot::take(Arc::clone(&self.core), seq);
         // Claude Code's `UserPromptSubmit` (contract v7): asked before anything of the
         // turn reaches the provider. A blocked prompt never sends `turn/start`.
-        let submitted = self.core.user_prompt_submit(&prompt).await;
+        let submitted = self.core.user_prompt_submit(&prompt, stop_hook).await;
         if let Some(reason) = submitted.block_reason() {
             // The guard must be gone before anything else touches the state; the
             // events go to the stream already reserved, so the hook's own
@@ -880,6 +923,7 @@ impl AgentSession for CodexSession {
             let model = {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
+                    state.prompt_stop = None;
                     state.turn = None;
                 }
                 state.model.clone()
@@ -930,6 +974,7 @@ impl AgentSession for CodexSession {
                         text: text.to_owned(),
                     });
                 }
+                state.prompt_stop = None;
                 state.dispatch = Dispatch::Writing;
                 state.owner_pending = true;
                 (false, Some(params))
@@ -939,6 +984,7 @@ impl AgentSession for CodexSession {
             let model = {
                 let mut state = self.core.lock();
                 if state.turn_seq == seq {
+                    state.prompt_stop = None;
                     state.turn = None;
                     state.turn_id = None;
                 }
@@ -1133,6 +1179,9 @@ impl AgentSession for CodexSession {
             let running = state.turn.is_some();
             if running {
                 state.stop.get_or_insert(StopCause::Interrupted);
+                if let Some(signal) = &state.prompt_stop {
+                    signal.send_replace(true);
+                }
             }
             (running, state.dispatch, state.turn_seq)
         };
@@ -1225,6 +1274,9 @@ impl AgentSession for CodexSession {
                 return Ok(());
             }
             state.closed = true;
+            if let Some(signal) = state.prompt_stop.take() {
+                signal.send_replace(true);
+            }
             state.pending.clear();
             state.turn.is_some()
         };

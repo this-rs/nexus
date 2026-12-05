@@ -2591,6 +2591,40 @@ async fn dropping_send_turn_during_a_never_returning_hook_releases_the_slot() {
     session.close().await.expect("close");
 }
 
+/// Close also preempts the pending callback. Do NOT poll the send future while
+/// close runs: the signal must still be observable when that future resumes.
+#[tokio::test]
+async fn closing_a_session_preempts_a_prompt_hook_that_never_returns() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .expect("close itself does not wait for the pending callback")
+        .expect("close");
+    let result = tokio::time::timeout(Duration::from_secs(2), sending.as_mut())
+        .await
+        .expect("close preempts the never-returning callback promptly");
+    let error = result
+        .err()
+        .expect("a closed session cannot return a turn stream");
+    assert_eq!(error, ProviderError::Closed);
+    drop(sending);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert!(staging.requests("session/prompt").is_empty());
+    assert!(staging.requests("session/cancel").is_empty());
+}
+
 /// HOOKS-PARITE: an `interrupt` that lands while `user_prompt_submit` runs ends the
 /// turn **before** any `session/prompt` — no `session/cancel` sent ahead of a prompt
 /// that does not exist — and the slot is released for the next turn.
