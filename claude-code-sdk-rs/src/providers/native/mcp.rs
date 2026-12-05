@@ -3,7 +3,7 @@
 //!
 //! Two transports, chosen by the [`McpServerSpec`] of the session:
 //!
-//! - **stdio** — the process is started by [`isolated_command`] only (the guard
+//! - **stdio** — the process is started by [`isolated_command_in`] only (the guard
 //!   test forbids any other spawn under `providers/`): empty environment, the base
 //!   allowlist plus `EnvSpec.inherit`, then `EnvSpec.set`, then the server's own
 //!   `env`. Nothing the host process holds is inherited by name; nothing secret is

@@ -1,4 +1,4 @@
-//! The agent process: launched through the single launcher ([`isolated_command`]),
+//! The agent process: launched through the single launcher ([`isolated_command_in`]),
 //! JSON-RPC lines on stdio, request/response correlation, and a shutdown that kills
 //! the whole process tree.
 //!
@@ -129,7 +129,7 @@ pub fn spawn_error(error: &std::io::Error, program: &std::path::Path) -> Provide
 
 /// Builds the command of a launch: the single launcher, then explicit variables.
 ///
-/// A bare `launch.program` (`npx`, `opencode`, the agent's argv[0]) is resolved against
+/// A bare `launch.program` (`npx`, `opencode`, the agent's `argv[0]`) is resolved against
 /// the `PATH` the launch sets — the operator's, from the instance's `env` — not the
 /// server's inherited one, so the program the session's environment selects is the one
 /// that runs (never a homonym earlier in the server's own `PATH`).

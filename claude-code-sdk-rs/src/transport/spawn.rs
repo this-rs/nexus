@@ -162,8 +162,7 @@ impl EnvPolicy {
 
 /// Applies `policy` to a command **before** any explicit `cmd.env(..)`:
 /// `env_clear` also drops variables already set on the command. The child `PATH` comes from the
-/// host's (for [`isolated_command`](crate::transport::spawn::isolated_command), which captures
-/// the host); [`isolated_command_in`](crate::transport::spawn::isolated_command_in) passes the
+/// host's (for [`isolated_command`], which captures the host); [`isolated_command_in`] passes the
 /// launch context's PATH so resolution and the child env are one reading.
 pub fn apply_env_policy(cmd: &mut Command, policy: &EnvPolicy) {
     apply_env_policy_from(cmd, policy, std::env::vars_os());

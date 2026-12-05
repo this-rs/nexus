@@ -3406,7 +3406,16 @@ mod tests {
     /// lookup, no filesystem probing, nothing that depends on the host.
     #[tokio::test]
     async fn an_explicit_cli_path_is_used_without_searching() {
-        let path = PathBuf::from("/nonexistent/double/claude");
+        let dir = tempfile::tempdir().expect("isolated CLI fixture");
+        let path = dir.path().join("nonexistent-double-claude");
+        assert!(
+            path.is_absolute(),
+            "the configured CLI path is native and absolute"
+        );
+        assert!(
+            !path.exists(),
+            "construction must not require the CLI to exist"
+        );
         let options = ClaudeCodeOptions::builder().cli_path(&path).build();
 
         let transport = SubprocessTransport::new(options.clone()).expect("no search needed");
@@ -3428,7 +3437,16 @@ mod tests {
     /// usual places.
     #[test]
     fn for_print_mode_honours_an_explicit_cli_path() {
-        let path = PathBuf::from("/nonexistent/double/claude");
+        let dir = tempfile::tempdir().expect("isolated CLI fixture");
+        let path = dir.path().join("nonexistent-double-claude");
+        assert!(
+            path.is_absolute(),
+            "the configured CLI path is native and absolute"
+        );
+        assert!(
+            !path.exists(),
+            "construction must not require the CLI to exist"
+        );
         let options = ClaudeCodeOptions::builder().cli_path(&path).build();
         let transport =
             SubprocessTransport::for_print_mode(options, "the prompt".into()).expect("no search");

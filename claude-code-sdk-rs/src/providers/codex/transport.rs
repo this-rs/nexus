@@ -1,5 +1,5 @@
 //! The `codex app-server` process: launched through the single launcher
-//! ([`isolated_command`]), JSONL on stdio, request/response correlation, and a
+//! ([`isolated_command_in`]), JSONL on stdio, request/response correlation, and a
 //! shutdown that kills the whole process tree.
 //!
 //! One process per session. The reader task parses every line: a response goes to
