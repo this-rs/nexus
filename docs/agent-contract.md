@@ -1420,6 +1420,33 @@ portées qu'elle sait ne pas pouvoir honorer.
 jeton, `add_dirs` ← `extra_dirs`, `env` ← `EnvSpec.set`, `cli_path` ← extension, hooks
 `PreToolUse` / `PostToolUse` / `PreCompact` / `UserPromptSubmit` / `Stop` / `SubagentStop` / `Notification` (matcher `None`) ← `SessionHooks` quand présent (`before_compaction` → `systemMessage`, cf. §14.1 ; v7 : pas de `SessionStart`, que le CLI n'envoie pas aux callbacks SDK).
 
+### Santé locale d’instance Claude Code (opt-in)
+
+`ClaudeCodeConfig.health_context: Option<LaunchContext>` fournit les coordonnées
+non secrètes PATH/cwd d’une **sonde d’instance locale**, pas celles de toutes les
+futures sessions. `None` conserve la sonde historique. `Some` réutilise
+`get_cli_version_in` et `LocalCliContext::for_health` : le cwd explicite doit être
+absolu et exister comme répertoire au préflight. Un contexte incomplet ou invalide
+rend la santé `Unavailable` avec une erreur `Protocol` issue de `ConfigError`
+(`health_context_cwd_not_absolute` / `health_context_cwd_not_directory` pour ces
+refus), avant tout processus et sans repli de cwd. Un nom de CLI configuré mais
+absent reste `CliNotFound` avec ce nom, sans essayer le CLI par défaut.
+
+Ce contexte ne remplace ni `SessionSpec.cwd` ni son PATH ; `build_options` garde
+les coordonnées propres à la session. La sonde ne reçoit pas `options.env` en
+bloc ni les identifiants MCP, ne télécharge rien et ne connecte aucun compte.
+Les branches factory personnalisée et instance distante gardent leur portée et
+leur priorité. Le contrôle de répertoire ne canonicalise pas le cwd et ne donne
+aucune garantie TOCTOU après sa vérification.
+
+Preuve locale Unix sur la source `5d0e5c26` :
+`claude-code-sdk-rs/tests/claude_health_context.rs` (8 tests avec faux CLI, sans compte), plus
+`health_context_is_opt_in_and_does_not_replace_session_coordinates` (unitaire).
+Le mutant du seul acheminement PATH donne un échec causal nommé puis un succès
+après restauration ; celui des deux gardes cwd donne trois échecs causaux nommés
+(absent, fichier, relatif) puis les huit tests réussissent après restauration.
+Ces preuves ne mesurent ni Windows, ni SSH, ni le raccordement du backend.
+
 ## 16. Versionnement et features cargo (A12, A14)
 
 - Historique : v1 (e15cd6e, 81ad207) ; **v2** = v1 + champ optionnel `done.error` (ajout compatible :

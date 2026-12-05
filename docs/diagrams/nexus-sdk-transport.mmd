@@ -1,6 +1,7 @@
 %% name: nexus-sdk-transport
 %% covers: claude-code-sdk-rs/src/transport/*.rs, claude-code-sdk-rs/tests/claude_path_boundary.rs
-%% verified: d3ee1e2c
+%% verified: 5d0e5c26
+%% 5d0e5c26 : recoupement ciblé santé INSTANCE vs préflight SESSION ; 8 tests focused + 1 unitaire, mutants PATH/cwd causaux et restaurations vertes. Autres preuves historiques inchangées ; aucune nouvelle mesure Windows/SSH/backend/compte.
 flowchart TD
     subgraph legend["Légende"]
         direction LR
@@ -53,7 +54,7 @@ flowchart TD
         ERRLIST["✅ CliNotFound, diagnostic npm install -g<br/>plus tous les chemins essayés<br/><i>vérifié : faux node planté sur le PATH</i>"]
         ERRHOME["🟠 CliNotFound « Unable to determine home directory »<br/>inatteignable depuis un test : sans HOME,<br/>dirs retombe sur getpwuid et réussit"]
         DOWNLOAD["⚪ cli_download::download_cli<br/>réseau : hors test"]
-        LAUNCHCTX["✅ LaunchContext + LocalCliContext : même programme/PATH/cwd pour préflight et ouverture, interpréteur env-based compris ; options.env hors préflight sauf PATH, aucun nouveau grant HOME/SSH.<br/>query_print_mode partage résolution et builder mais n’a PAS de préflight.<br/><i>arbre f1ae5db6 identique à la source mesurée 4ebf180f : 6 tests Cargo = 5 parents fonctionnels + entrée enfant neutre ; 24 sous-cas isolés ; transport 108 verts ; lib all-features 1272 verts et 2 ignorés ; HOME/XDG temporaires. Mutant programme B : 1 enfant new rouge puis restauration verte ; traces existantes revalidées, ancien script exit1 conservé, aucun nouveau Cargo au recheck. Pas d’attestation Windows/compte/SSH/TOCTOU.</i>"]
+        LAUNCHCTX["✅ LaunchContext + LocalCliContext pour UNE SESSION : même programme/PATH/cwd pour préflight et ouverture, interpréteur env-based compris ; options.env hors préflight sauf PATH, aucun nouveau grant HOME/SSH.<br/>query_print_mode partage résolution et builder mais n’a PAS de préflight.<br/><i>arbre f1ae5db6 identique à la source mesurée 4ebf180f : 6 tests Cargo = 5 parents fonctionnels + entrée enfant neutre ; 24 sous-cas isolés ; transport 108 verts ; lib all-features 1272 verts et 2 ignorés ; HOME/XDG temporaires. Mutant programme B : 1 enfant new rouge puis restauration verte ; traces existantes revalidées, ancien script exit1 conservé, aucun nouveau Cargo au recheck. Pas d’attestation Windows/compte/SSH/TOCTOU.</i>"]
         CTOR --- LAUNCHCTX
         CTOR -->|"options.cli_path présent"| EXPLICIT
         CTOR -->|"absent"| FIND
@@ -73,6 +74,7 @@ flowchart TD
         direction TB
         CONNECT["✅ Transport::connect<br/><i>vérifié : faux CLI, src/bin/fake_claude.rs</i>"]
         IDEMPOTENT["✅ Ok sans second enfant<br/><i>vérifié : child_pid inchangé</i>"]
+        INSTANCEHEALTH["✅ voie DISTINCTE santé locale d’INSTANCE : health_context Some → get_cli_version_in → LocalCliContext::for_health, PATH/cwd explicitement capturés ; réutilise résolveur et command sans options.env/MCP credentials. Cwd incomplet / non absolu / non répertoire → refus AVANT processus ; CLI configuré absent non remplacé. None = santé historique inchangée. Ne fixe pas les futurs cwd de session ; pas de canonicalisation/garantie TOCTOU.<br/><i>Source 5d0e5c26 : tests/claude_health_context.rs : 8 réussis + 1 unitaire options ; PATH seul : 1 rouge causal env-shebang puis 1 vert restauré ; gardes cwd seules : 3 rouges causaux puis suite de 8 verte restaurée ; Unix avec faux CLI seulement. Le test appartient au diagramme providers.</i>"]
         VERSION["✅ check_cli_version → read_cli_version(LocalCliContext::command), puis SemVer::parse : mêmes programme, PATH et cwd que l’ouverture ; pas de copie générale de options.env.<br/><i>vérifié : claude_path_boundary, marqueurs exacts version/ouverture et canari absent de la sonde ; query sans préflight</i>"]
         OLDWARN["🔴 warn seulement, connect réussit quand même<br/>check_cli_version rend un Result qui ne peut jamais<br/>être Err, donc le if let Err de connect est mort<br/><i>test rouge laissé en ignore</i>"]
         NOVER["✅ version illisible → None, aucun diagnostic<br/>jamais 0.0.0, qui ferait croire à un CLI antique<br/><i>vérifié : version « nightly-build » en fichier voisin</i>"]
@@ -85,6 +87,7 @@ flowchart TD
         PGID["✅ pre_exec puis setpgid de 0 et 0<br/>retour vérifié : un échec refuse le lancement, sinon<br/>kill de -pid viserait le groupe du SDK lui-même<br/><i>vérifié : getpgid de l’enfant égale son pid</i>"]
         CONNECT -->|"state déjà Connected"| IDEMPOTENT
         CONNECT --> VERSION
+        INSTANCEHEALTH -.->|"résolveur partagé, contexte d’instance distinct"| LAUNCHCTX
         VERSION -->|"plus ancienne que MIN_CLI_VERSION, 2.1.280"| OLDWARN
         VERSION -->|"sortie --version non sémantique"| NOVER
         VERSION --> SPAWN
