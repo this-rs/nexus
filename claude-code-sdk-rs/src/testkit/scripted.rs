@@ -29,10 +29,11 @@ use super::transcript::Transcript;
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, BackgroundTask, BackgroundTaskStatus, CancelOutcome,
     CancelScope, Capabilities, CompactionInfo, CompactionPhase, CompactionTrigger, Cost, CostBasis,
-    EventStream, HealthStatus, HookSupport, InterruptOutcome, InterruptScope, ModelInfo,
-    PermissionDecision, PolicyMode, ProviderError, ProviderHealth, ProviderKind, QuestionAnswer,
-    QuestionReply, ResumeToken, SessionHooks, SessionSpec, StopReason, ToolCallInfo, ToolOutput,
-    ToolPolicy, ToolResultInfo, TurnInput, Usage,
+    EventStream, HealthStatus, HookPoint, HookPointLimit, HookSupport, InterruptOutcome,
+    InterruptScope, ModelInfo, PermissionDecision, PolicyMode, ProviderError, ProviderHealth,
+    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec,
+    StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput, Usage,
+    hooks_not_supported_data,
 };
 
 /// Capacity of the out-of-band buffer (contract §9).
@@ -645,12 +646,19 @@ impl ScriptedProvider {
         {
             let mut state = shared.lock();
             if spec.hooks.is_some() && shared.hooks.is_none() {
+                // The same shape as a real provider that runs no hook: the points it
+                // serves (`honored`, from its capabilities) and, per point it does not,
+                // why (a scripted provider carries no hook event at all).
+                let points: Vec<(HookPoint, HookPointLimit)> = HookPoint::ALL
+                    .into_iter()
+                    .map(|point| (point, HookPointLimit::NotCarried))
+                    .collect();
                 shared.emit(
                     &mut state,
                     Origin::OutOfBand,
                     AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),
-                        data: Value::Null,
+                        data: hooks_not_supported_data("scripted", capabilities, &points),
                     },
                 );
             }

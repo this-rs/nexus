@@ -54,7 +54,7 @@ const USAGE: &str = "usage: nexus-tools [--listen ADDR] [--allow-origin ORIGIN].
        nexus-tools --version | --capabilities\n\
        nexus-tools obscura (mcp|serp) ...   (a build with the `obscura` feature: the embedded browser)\n\
 environment: NEXUS_TOOLS_KEY (signing key, >= 32 bytes), NEXUS_TOOLS_PROFILE (stdio token), \
-NEXUS_TOOLS_LOG";
+NEXUS_TOOLS_LOG, NEXUS_TOOLS_ENV_INHERIT (explicit comma-separated tooling variable names)";
 
 struct Options {
     listen: Option<SocketAddr>,
@@ -210,13 +210,35 @@ fn registry(options: &Options) -> Result<ToolRegistry, String> {
     let mut registry = nexus_tools::files::register(ToolRegistry::new(), &files);
     #[cfg(unix)]
     {
+        // A trusted launcher may preserve selected tooling through the shell's second
+        // environment filter. Presence alone never opts a variable in; no secret-shaped
+        // name or HOME override is accepted. Do not echo this input on error.
+        let inherit = match std::env::var("NEXUS_TOOLS_ENV_INHERIT") {
+            Ok(names) => names,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(_) => return Err("invalid NEXUS_TOOLS_ENV_INHERIT: expected tooling names".into()),
+        };
+        let inherit: Vec<&str> = inherit
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        if options.listen.is_some() && !inherit.is_empty() {
+            return Err(
+                "NEXUS_TOOLS_ENV_INHERIT is for one harness session over stdio, not --listen"
+                    .into(),
+            );
+        }
         // The host's git/gh credential context, when the harness that launched this server
         // supplied it (`NEXUS_TOOLS_GIT_CONFIG_GLOBAL`, `NEXUS_TOOLS_GH_TOKEN`): the sandboxed
         // `git`/`gh` then authenticate exactly like the host, while the shell keeps its own HOME.
-        let env = nexus_tools::shell::EnvPolicy::default().with_host_credentials(
-            std::env::var("NEXUS_TOOLS_GIT_CONFIG_GLOBAL").ok(),
-            std::env::var("NEXUS_TOOLS_GH_TOKEN").ok(),
-        );
+        let env = nexus_tools::shell::EnvPolicy::default()
+            .with_inherited(inherit)
+            .map_err(|error| format!("invalid NEXUS_TOOLS_ENV_INHERIT: {error}"))?
+            .with_host_credentials(
+                std::env::var("NEXUS_TOOLS_GIT_CONFIG_GLOBAL").ok(),
+                std::env::var("NEXUS_TOOLS_GH_TOKEN").ok(),
+            );
         let shell = nexus_tools::shell::ShellConfig::new(files.scope(), &output_dir)
             .map_err(|e| format!("cannot prepare the shell tools: {e}"))?
             .with_env(env);
@@ -481,6 +503,7 @@ fn capabilities() -> String {
         "version": env!("CARGO_PKG_VERSION"),
         "tls": cfg!(feature = "tls"),
         "obscura": cfg!(feature = "obscura"),
+        "shell_env_inherit": cfg!(unix),
     })
     .to_string()
 }

@@ -141,6 +141,16 @@ required-features = ["provider-native"]
 name = "codex_conformance"
 required-features = ["testkit", "provider-codex"]
 
+# HOST-ROOTS: the effective roots of a Codex session (symlinked cwd, aliases, dangling extras),
+# measured against fake_codex — no connection, no paid turn.
+[[test]]
+name = "codex_roots"
+required-features = ["provider-codex"]
+
+[[test]]
+name = "codex_path_boundary"
+required-features = ["provider-codex"]
+
 # What the adapter sends, checked offline against the real 0.160.0 schema and answers.
 [[test]]
 name = "codex_real_schema"

@@ -179,26 +179,12 @@ async fn query_print_mode(
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::sync::Mutex;
 
-    // `options.cli_path` used to be ignored here: print mode always searched the
-    // PATH and the usual install locations, so an explicit path — a non-standard
-    // install, or a test double — was silently dropped and the call failed on a
-    // host with no `claude` anywhere. `SubprocessTransport::new` and
-    // `SubprocessTransport::for_print_mode` both honour it; this now matches them.
-    let cli_path = match options.cli_path {
-        // Nothing local to find: the program runs on the remote machine.
-        _ if options.remote.is_some() => std::path::PathBuf::from(
-            &options
-                .remote
-                .as_ref()
-                .map(|r| r.cli.clone())
-                .unwrap_or_default(),
-        ),
-        Some(ref explicit_path) => {
-            debug!("Using explicit CLI path: {:?}", explicit_path);
-            explicit_path.clone()
-        },
-        None => crate::transport::subprocess::find_claude_cli()?,
-    };
+    // The same resolution every entry point uses (HOST-TOOLCHAIN): a local
+    // configured name/path frozen on the launch PATH/cwd, or a remote as given;
+    // otherwise the CLI on the environment `options.env` carries —
+    // the operator's PATH — before nexus's own search. One rule for `new`,
+    // `for_print_mode` and this print-mode query, so they cannot pick two binaries.
+    let cli_path = crate::transport::subprocess::resolve_cli_path(&options)?;
     // One builder for every entry point: flags, working directory, environment
     // (`options.env`, `options.env_policy`) and the MCP secret file come from the
     // same function the streaming transport uses.

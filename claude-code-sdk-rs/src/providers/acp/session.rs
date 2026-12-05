@@ -38,24 +38,54 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::AcpConfig;
 use super::map::{Ask, MapConfig, MapState, answer_for, auto_answer, mode_id_for, session_answer};
 use super::transport::{Inbound, Process};
 use super::wire::{
-    CancelParams, ModeInfo, ModeState, PermissionOption, PermissionRequest, PromptParams,
-    SessionNotification, SetModeParams, TextBlock,
+    CancelParams, ModeInfo, ModeState, PermissionOption, PermissionRequest, PromptBlock,
+    PromptParams, SessionNotification, SetModeParams,
 };
 use crate::agent::{
-    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream,
-    InterruptOutcome, InterruptScope, PermissionDecision, PermissionScope, PolicyDecision,
-    PolicyMode, ProcessDiagnostic, ProviderError, ProviderKind, QuestionAnswer, ResumeToken,
-    SessionLimits, StopReason, ToolPolicy, TurnInput,
+    AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, HookReply,
+    InputBlock, InterruptOutcome, InterruptScope, NotificationInfo, PermissionDecision,
+    PermissionScope, PolicyDecision, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError,
+    ProviderKind, QuestionAnswer, ResumeToken, SessionHooks, SessionLimits, StopReason, ToolPolicy,
+    TurnInput, prompt_blocked_text,
 };
 
 /// Capacity of the out-of-band buffer.
 pub(crate) const OUT_OF_BAND_CAPACITY: usize = 1024;
+
+/// Longest a hook may take before it is skipped (`hook_timeout`) — the native
+/// harness's `NativeConfig::hook_timeout` default: a hook advises, it never holds
+/// the session.
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A sticky, reservation-local stop. Sender closure also wakes the waiter so
+/// the caller rechecks its authoritative State (closed/seq/turn/stop).
+/// No watch::Ref escapes this future into the caller's State lock.
+async fn prompt_hook_stopped(mut signal: watch::Receiver<bool>) {
+    drop(signal.wait_for(|stopped| *stopped).await);
+}
+
+#[cfg(test)]
+mod prompt_stop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_published_before_waiting_is_not_lost() {
+        let (signal, _) = watch::channel(false);
+        signal.send_replace(true);
+        // Subscribe AFTER publication: `changed()` alone would wait for ANOTHER
+        // write. The sticky predicate observes the existing true value.
+        let receiver = signal.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), prompt_hook_stopped(receiver))
+            .await
+            .expect("a stop already published before waiting remains observable");
+    }
+}
 
 /// How long `session/set_mode` may take to be answered.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,6 +111,19 @@ struct PendingAsk {
     tool: String,
 }
 
+/// How far the turn went on the wire. The cancel path reads it so that a
+/// `session/cancel` can never precede the `session/prompt` it is meant to cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    /// Nothing was written.
+    Idle,
+    /// `session/prompt` is in flight: its owner issues any pending cancel once the
+    /// prompt is written.
+    Writing,
+    /// The prompt was written.
+    Written,
+}
+
 pub(crate) struct State {
     closed: bool,
     dead: Option<ProviderError>,
@@ -88,9 +131,19 @@ pub(crate) struct State {
     prompt_id: Option<i64>,
     turn_seq: u64,
     stop: Option<StopCause>,
+    /// A fresh sticky signal for THIS pre-dispatch reservation. Never reused by
+    /// another seq and never held while the dispatch owner writes an RPC.
+    prompt_stop: Option<watch::Sender<bool>>,
     out_of_band: VecDeque<AgentEvent>,
     out_of_band_dropped: u64,
     out_of_band_taken: bool,
+    /// A `session/prompt` may have been written: from that moment the turn exists on the
+    /// agent even if `send_turn` is gone, so the slot can only be released by a proven
+    /// failure or the turn's own terminal.
+    dispatch: Dispatch,
+    /// A dispatch owner has not resolved yet: its turn's stream may already be closed (the
+    /// terminal arrived first), but admission stays refused until the owner resolves.
+    owner_pending: bool,
     pending: HashMap<String, PendingAsk>,
     /// Tools approved for the session (session-scoped approvals, mirrors native).
     approved: HashSet<String>,
@@ -104,6 +157,10 @@ pub(crate) struct State {
     /// session was resumed (the agent has that first turn in its history already,
     /// a notice announced it: resend would duplicate the prompt mid-conversation).
     pending_system_prompt: Option<String>,
+    /// What `session_start` added for the model, delivered as a leading text block
+    /// of the first `session/prompt`; taken on that first turn, like the system
+    /// prompt.
+    pending_session_context: Option<String>,
 }
 
 impl State {
@@ -134,7 +191,9 @@ impl State {
         if terminal {
             self.turn = None;
             self.prompt_id = None;
+            self.dispatch = Dispatch::Idle;
             self.stop = None;
+            self.prompt_stop = None;
             self.pending.clear();
         }
         out_of_band
@@ -148,10 +207,17 @@ pub(crate) struct Core {
     session_id: String,
     turn_timeout_ms: Option<u64>,
     ceiling: Option<ToolPolicy>,
+    /// The host's hooks at the boundaries this adapter composes itself
+    /// (`session_start`, `user_prompt_submit`, `notification`).
+    hooks: Option<Arc<dyn SessionHooks>>,
+    hook_timeout: Duration,
     shared: Arc<Shared>,
     state: Mutex<State>,
     wake: Notify,
     ask_seq: AtomicU64,
+    /// Serializes the writes that decide WHO owns the wire: the dispatch of a prompt and a
+    /// cancel. Never held across a hook.
+    wire_gate: tokio::sync::Mutex<()>,
 }
 
 /// Everything `open` / `resume` hand over to build a session.
@@ -175,6 +241,10 @@ pub(crate) struct CoreParts {
     /// has no system prompt; the agent received it in the first turn of the
     /// original session, which `session/load` replays).
     pub(crate) pending_system_prompt: Option<String>,
+    /// The host's hooks, kept only when this provider serves at least one point.
+    pub(crate) hooks: Option<Arc<dyn SessionHooks>>,
+    /// What `session_start` added for the model, delivered with the first turn.
+    pub(crate) pending_session_context: Option<String>,
 }
 
 impl Core {
@@ -195,9 +265,12 @@ impl Core {
             prompt_id: None,
             turn_seq: 0,
             stop: None,
+            prompt_stop: None,
             out_of_band: VecDeque::new(),
             out_of_band_dropped: 0,
             out_of_band_taken: false,
+            dispatch: Dispatch::Idle,
+            owner_pending: false,
             pending: HashMap::new(),
             approved: HashSet::new(),
             policy: parts.policy,
@@ -208,6 +281,7 @@ impl Core {
             noticed: HashSet::new(),
             map,
             pending_system_prompt: parts.pending_system_prompt,
+            pending_session_context: parts.pending_session_context,
         };
         for event in parts.initial_events {
             state.push_out_of_band(event);
@@ -218,10 +292,13 @@ impl Core {
             session_id: parts.session_id,
             turn_timeout_ms: parts.limits.turn_timeout_ms,
             ceiling: parts.ceiling,
+            hooks: parts.hooks,
+            hook_timeout: HOOK_TIMEOUT,
             shared: parts.shared,
             state: Mutex::new(state),
             wake: Notify::new(),
             ask_seq: AtomicU64::new(1),
+            wire_gate: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(pump(Arc::clone(&core), inbound));
         core
@@ -251,6 +328,143 @@ impl Core {
 
     fn is_closed(&self) -> bool {
         self.lock().closed
+    }
+
+    /// Asks the host's `user_prompt_submit` about the input of the turn (Claude
+    /// Code's `UserPromptSubmit`, contract v7), before `session/prompt` leaves. A
+    /// hook that does not answer in time is skipped (`hook_timeout`) and the turn
+    /// goes on: a hook advises, it never holds the session.
+    async fn user_prompt_submit(
+        &self,
+        prompt: &str,
+        stop_hook: watch::Receiver<bool>,
+    ) -> HookReply {
+        let Some(hooks) = &self.hooks else {
+            return HookReply::none();
+        };
+        let info = PromptInfo::new(prompt);
+        tokio::select! {
+            biased;
+            // A stop already published before the first poll is not lost. The
+            // helper drops its watch::Ref before the caller can relock State.
+            () = prompt_hook_stopped(stop_hook) => HookReply::none(),
+            answer = tokio::time::timeout(self.hook_timeout, hooks.user_prompt_submit(&info)) => match answer {
+                Ok(reply) => {
+                    self.hook_system_message("user_prompt_submit", &reply);
+                    reply
+                },
+                Err(_) => {
+                    self.notice(
+                        "hook_timeout",
+                        json!({ "provider": "acp", "hook": "user_prompt_submit" }),
+                    );
+                    HookReply::none()
+                },
+            },
+        }
+    }
+
+    /// Shows a hook's `system_message` to the user (Claude Code: "<Event> says: …").
+    fn hook_system_message(&self, hook: &str, reply: &HookReply) {
+        if let Some(message) = reply.system_text() {
+            self.notice(
+                "hook_system_message",
+                json!({ "provider": "acp", "hook": hook, "message": message }),
+            );
+        }
+    }
+
+    /// Tells the host, without waiting for it, that a call waits for a person
+    /// (Claude Code's `Notification`, type `permission_prompt`). Its answer is not
+    /// read and the turn does not wait for it.
+    fn notify_permission_prompt(&self, tool: &str) {
+        let Some(hooks) = self.hooks.clone() else {
+            return;
+        };
+        let info = NotificationInfo::permission_prompt(tool);
+        let timeout = self.hook_timeout;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(timeout, hooks.notification(&info)).await;
+        });
+    }
+
+    /// A prompt whose write failed: it may have been partial, so the prompt may exist on
+    /// the agent. The session is CLOSED with a diagnostic rather than admitting another
+    /// turn on a slot nobody can account for.
+    async fn close_indeterminate(&self, method: &str, detail: &str) {
+        {
+            let mut state = self.lock();
+            // The diagnostic goes out BEFORE `closed` stops non-terminal events.
+            state.push_out_of_band(AgentEvent::ProviderNotice {
+                kind: "dispatch_outcome_unknown".to_owned(),
+                data: json!({
+                    "provider": "acp",
+                    "method": method,
+                    "detail": detail,
+                    "note": "the session is closed: a prompt may exist on the agent",
+                }),
+            });
+            state.closed = true;
+            state.turn = None;
+            state.prompt_id = None;
+            state.dispatch = Dispatch::Idle;
+            state.owner_pending = false;
+            state.stop = None;
+            state.prompt_stop = None;
+            state.pending.clear();
+        }
+        self.wake.notify_waiters();
+        let _ = self.process.shutdown().await;
+    }
+
+    /// The turn an `interrupt` that arrived before the dispatch ends: nothing was written
+    /// to the agent, so the turn is `done interrupted` with no `session/cancel`.
+    fn stopped_turn(&self, sink: &mpsc::UnboundedSender<AgentEvent>, _cause: StopCause) {
+        let _ = sink.send(AgentEvent::Done {
+            stop_reason: StopReason::Interrupted,
+            subtype: Some("interrupted".to_owned()),
+            is_error: false,
+            result_text: None,
+            usage: crate::agent::Usage::default(),
+            cost: crate::agent::Cost::default(),
+            duration_ms: 0,
+            duration_api_ms: None,
+            num_turns: 0,
+            model: None,
+            provider_session_id: Some(self.session_id.clone()),
+            structured_output: None,
+            error: None,
+        });
+    }
+
+    /// The turn a blocked `user_prompt_submit` ends: no `session/prompt` leaves, the
+    /// reason is said, and the reservation closes with `done { num_turns: 0 }` carrying
+    /// the CLI's exact text.
+    ///
+    /// The events go to the stream `send_turn` already reserved, not to a new one: a
+    /// `system_message` the hook emitted before blocking must keep its place (notice,
+    /// then `prompt_blocked`, then `done`). No lock is taken here.
+    fn blocked_turn(&self, sink: &mpsc::UnboundedSender<AgentEvent>, prompt: &str, reason: &str) {
+        let _ = sink.send(AgentEvent::ProviderNotice {
+            kind: "prompt_blocked".to_owned(),
+            data: json!({ "provider": "acp", "hook": "user_prompt_submit", "reason": reason }),
+        });
+        let _ = sink.send(AgentEvent::Done {
+            stop_reason: StopReason::Completed,
+            subtype: None,
+            is_error: false,
+            result_text: Some(prompt_blocked_text(reason, prompt)),
+            usage: crate::agent::Usage::default(),
+            cost: crate::agent::Cost::default(),
+            duration_ms: 0,
+            duration_api_ms: None,
+            num_turns: 0,
+            // The turn never reached the agent: no model answered it.
+            model: None,
+            provider_session_id: Some(self.session_id.clone()),
+            structured_output: None,
+            error: None,
+        });
     }
 
     fn notice(&self, kind: &str, data: Value) {
@@ -384,6 +598,9 @@ impl Core {
     /// Registers the request, then emits its events (the request is answerable as
     /// soon as the consumer sees the `permission_ask`).
     fn raise(&self, rpc_id: Value, ask: Ask) {
+        // A call now waits for a person: Claude Code's `Notification`
+        // (`permission_prompt`, contract v7), told once, without waiting for it.
+        self.notify_permission_prompt(&ask.tool);
         let request_id = format!("acp-ask-{}", self.ask_seq.fetch_add(1, Ordering::SeqCst));
         self.lock().pending.insert(
             request_id.clone(),
@@ -469,9 +686,17 @@ impl Core {
 
     /// `session/cancel`: every pending permission request is answered `cancelled`
     /// first (the protocol requires it), then the notification goes out.
-    async fn request_cancel(&self) -> Result<(), ProviderError> {
+    /// Cancels the turn of `seq`, under the wire gate: the cancel may only follow the
+    /// prompt it cancels, and only while THAT turn still holds the slot. A late cancel
+    /// (the turn ended, or a newer one started) writes nothing.
+    async fn request_cancel(&self, seq: u64) -> Result<(), ProviderError> {
+        let _gate = self.wire_gate.lock().await;
         let pending: Vec<PendingAsk> = {
             let mut state = self.lock();
+            if state.turn_seq != seq || state.turn.is_none() || state.dispatch != Dispatch::Written
+            {
+                return Ok(());
+            }
             state.pending.drain().map(|(_, ask)| ask).collect()
         };
         for ask in pending {
@@ -505,6 +730,49 @@ async fn pump(core: Arc<Core>, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
                 core.on_death(code);
                 break;
             },
+        }
+    }
+}
+
+/// The turn slot `send_turn` takes before it awaits a hook.
+///
+/// A `send_turn` future can be dropped while it waits (`interrupt`, a cancelled turn,
+/// a dropped stream). Without this guard the reservation would stay in `State::turn`
+/// for the life of the session and every later `send_turn` would answer
+/// `TurnInProgress`. It only covers the pre-send window: it is disarmed BEFORE the
+/// dispatch, because from the first byte written the prompt may exist on the agent and
+/// the slot must stay taken until a write failure or the turn's own terminal.
+struct TurnSlot {
+    core: Arc<Core>,
+    seq: u64,
+    armed: bool,
+}
+
+impl TurnSlot {
+    fn take(core: Arc<Core>, seq: u64) -> Self {
+        Self {
+            core,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.core.lock();
+        // A newer turn owns the slot: never clear someone else's.
+        if state.turn_seq == self.seq {
+            state.turn = None;
+            state.prompt_id = None;
+            state.prompt_stop = None;
         }
     }
 }
@@ -555,85 +823,219 @@ impl AgentSession for AcpSession {
     async fn send_turn(&self, input: TurnInput) -> Result<EventStream, ProviderError> {
         self.core.usable()?;
         if input.has_images() {
-            return Err(ProviderError::unsupported("images"));
+            if !self.capabilities.images {
+                return Err(ProviderError::unsupported("images"));
+            }
+            // Same checked MIME/base64/size envelope as the SDK's CLI image input.
+            crate::providers::claude_code::input::content_blocks(&input)?;
         }
-        let text = input.joined_text();
-        if text.trim().is_empty() {
+        if input.joined_text().trim().is_empty() && !input.has_images() {
             return Err(ProviderError::invalid("a turn needs some text"));
         }
-        // The session's `SystemPromptSpec`, if any, is delivered as a leading
-        // `text` block of the FIRST `session/prompt` — ACP has no system role —
-        // and consumed there: subsequent turns and resumed sessions do not
-        // carry it (it would duplicate mid-conversation; the agent kept the
-        // first turn in its history).
-        let system_prompt = {
-            let mut state = self.core.lock();
-            state.pending_system_prompt.take()
-        };
-        let mut blocks = Vec::with_capacity(1 + usize::from(system_prompt.is_some()));
-        if let Some(text) = system_prompt {
-            blocks.push(TextBlock {
-                r#type: "text".to_owned(),
-                text,
-            });
-        }
-        blocks.push(TextBlock {
-            r#type: "text".to_owned(),
-            text,
-        });
-        let params = serde_json::to_value(PromptParams {
-            session_id: self.core.session_id.clone(),
-            prompt: blocks,
-        })
-        .map_err(|_| ProviderError::protocol("prompt parameters"))?;
+        let prompt = input.joined_text();
+        // The turn slot is taken BEFORE the hook runs, so a second concurrent
+        // `send_turn` is refused here instead of asking the hook twice.
         let (sender, receiver) = mpsc::unbounded_channel();
+        // The blocked path answers on the SAME stream: a `system_message` the hook
+        // emits before blocking must not be thrown away with a dropped receiver.
+        let sink = sender.clone();
         let id = self.core.process.next_id();
-        let seq = {
+        let (seq, stop_hook) = {
             let mut state = self.core.lock();
             if state.closed {
                 return Err(ProviderError::Closed);
             }
-            if state.turn.is_some() {
+            if state.turn.is_some() || state.owner_pending {
                 return Err(ProviderError::TurnInProgress);
             }
             state.turn = Some(sender);
             // Recorded before the request leaves: the answer may beat us back.
             state.prompt_id = Some(id);
             state.stop = None;
+            let (stop_sender, stop_hook) = watch::channel(false);
+            state.prompt_stop = Some(stop_sender);
             state.turn_seq += 1;
             state.map.begin_turn();
-            state.turn_seq
+            (state.turn_seq, stop_hook)
         };
-        if let Err(error) = self
-            .core
-            .process
-            .send_ordered(id, "session/prompt", params)
-            .await
-        {
-            // No stream was handed out: the refusal is the answer of `send_turn`.
-            let mut state = self.core.lock();
-            if state.turn_seq == seq {
-                state.turn = None;
-                state.prompt_id = None;
+        // Releases the reservation if this future is dropped mid-hook (interrupt,
+        // cancelled turn, dropped stream).
+        let mut slot = TurnSlot::take(Arc::clone(&self.core), seq);
+        // Claude Code's `UserPromptSubmit` (contract v7): asked before `session/prompt`
+        // leaves. A blocked prompt never sends the request.
+        let submitted = self.core.user_prompt_submit(&prompt, stop_hook).await;
+        if let Some(reason) = submitted.block_reason() {
+            // The guard is gone before anything else touches the state; the events go
+            // to the stream already reserved, so the hook's own `system_message` keeps
+            // its place ahead of `prompt_blocked`.
+            {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.prompt_stop = None;
+                    state.turn = None;
+                    state.prompt_id = None;
+                }
             }
-            return Err(error);
+            slot.disarm();
+            self.core.blocked_turn(&sink, &prompt, reason);
+            drop(sink);
+            return Ok(Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+            ));
         }
-        if let Some(after_ms) = self.core.turn_timeout_ms {
+        // ONE serialized decision, under a single lock: the stop and the close, the
+        // session's pending contexts (cloned, not taken), and the "session/prompt may be
+        // written" mark. An `interrupt()` racing this block takes the lock either before
+        // it (its `stop` is read here, so nothing is written) or after it (it sees
+        // `Writing`, and the dispatch owner sends the cancel once the prompt is written) —
+        // so a `session/cancel` can never precede the prompt it cancels.
+        let (stopped, system_prompt, session_context) = {
+            let mut state = self.core.lock();
+            if state.closed || state.turn_seq != seq || state.turn.is_none() {
+                return Err(ProviderError::Closed);
+            }
+            if state.stop.is_some() {
+                (true, None, None)
+            } else {
+                // The "may be written" mark is taken in THIS lock: an `interrupt()` after
+                // it sees `Writing` and defers its cancel to the dispatch owner.
+                state.prompt_stop = None;
+                state.dispatch = Dispatch::Writing;
+                state.owner_pending = true;
+                (
+                    false,
+                    state.pending_system_prompt.clone(),
+                    state.pending_session_context.clone(),
+                )
+            }
+        };
+        if stopped {
+            {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.prompt_stop = None;
+                    state.turn = None;
+                    state.prompt_id = None;
+                }
+            }
+            slot.disarm();
+            self.core.stopped_turn(&sink, StopCause::Interrupted);
+            drop(sink);
+            return Ok(Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+            ));
+        }
+        let before = usize::from(system_prompt.is_some()) + usize::from(session_context.is_some());
+        let after = usize::from(submitted.context_text().is_some());
+        let mut blocks = Vec::with_capacity(input.blocks.len() + before + after);
+        if let Some(text) = session_context {
+            blocks.push(PromptBlock::Text { text });
+        }
+        if let Some(text) = system_prompt {
+            blocks.push(PromptBlock::Text { text });
+        }
+        blocks.extend(input.blocks.into_iter().filter_map(|block| match block {
+            InputBlock::Text { text } if text.is_empty() => None,
+            InputBlock::Text { text } => Some(PromptBlock::Text { text }),
+            InputBlock::Image {
+                media_type,
+                data_base64,
+            } => Some(PromptBlock::Image {
+                mime_type: media_type,
+                data: data_base64,
+            }),
+        }));
+        if let Some(text) = submitted.context_text() {
+            blocks.push(PromptBlock::Text {
+                text: text.to_owned(),
+            });
+        }
+        let params = match serde_json::to_value(PromptParams {
+            session_id: self.core.session_id.clone(),
+            prompt: blocks,
+        }) {
+            Ok(params) => params,
+            // Nothing was written: the reservation is released by `slot` on return, and
+            // the `Writing` mark goes back to `Idle`.
+            Err(_) => {
+                let mut state = self.core.lock();
+                if state.turn_seq == seq {
+                    state.dispatch = Dispatch::Idle;
+                    state.owner_pending = false;
+                }
+                return Err(ProviderError::protocol("prompt parameters"));
+            },
+        };
+        // From here on the prompt may be WRITTEN: the dispatch goes to an owner a dropped
+        // `send_turn` cannot abandon. The slot is released by that owner when it can prove
+        // the prompt never left, closed when it cannot, and otherwise left to the turn's
+        // own terminal.
+        slot.disarm();
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                let active = {
-                    let mut state = core.lock();
-                    let active = state.turn_seq == seq && state.turn.is_some();
-                    if active {
-                        state.stop.get_or_insert(StopCause::TimedOut(after_ms));
-                    }
-                    active
+                // The dispatch write takes the wire gate: a cancel can never be written
+                // before the prompt it cancels. The gate is dropped before any cancel path.
+                let written = {
+                    let _gate = core.wire_gate.lock().await;
+                    core.process
+                        .send_ordered(id, "session/prompt", params)
+                        .await
                 };
-                if active {
-                    let _ = core.request_cancel().await;
+                if let Err(error) = written {
+                    // A write that failed may have been partial: the prompt may exist on
+                    // the agent. No newer turn was admitted while we owned the dispatch, so
+                    // closing here corrupts nobody — it refuses the next admission.
+                    core.close_indeterminate("session/prompt", &error.to_string())
+                        .await;
+                    let _ = answered.send(Err(error));
+                    return;
                 }
+                let stop = {
+                    let mut state = core.lock();
+                    // The prompt was written: what it carried is consumed exactly once,
+                    // even when the turn's terminal arrived before we got here.
+                    state.pending_system_prompt = None;
+                    state.pending_session_context = None;
+                    let alive = state.turn_seq == seq && state.turn.is_some();
+                    if alive {
+                        state.dispatch = Dispatch::Written;
+                    }
+                    // The ownership ends here: admission is open again.
+                    state.owner_pending = false;
+                    if alive { state.stop } else { None }
+                };
+                // An interrupt that arrived while the prompt was in flight and whose turn
+                // is still alive: the cancel is tied to THIS seq.
+                if stop.is_some() {
+                    let _ = core.request_cancel(seq).await;
+                }
+                if let Some(after_ms) = core.turn_timeout_ms {
+                    let core = Arc::clone(&core);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                        let active = {
+                            let mut state = core.lock();
+                            let active = state.turn_seq == seq && state.turn.is_some();
+                            if active {
+                                state.stop.get_or_insert(StopCause::TimedOut(after_ms));
+                            }
+                            active
+                        };
+                        if active {
+                            let _ = core.request_cancel(seq).await;
+                        }
+                    });
+                }
+                let _ = answered.send(Ok(()));
             });
+        }
+        match answer.await {
+            Ok(Ok(())) => {},
+            // The refusal is the answer of `send_turn`; the owner already released the slot.
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ProviderError::Closed),
         }
         Ok(Box::pin(
             tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
@@ -646,7 +1048,7 @@ impl AgentSession for AcpSession {
         decision: PermissionDecision,
     ) -> Result<(), ProviderError> {
         self.core.usable()?;
-        let (rpc_id, answer, cancel) = {
+        let (rpc_id, answer, cancel, seq) = {
             let mut state = self.core.lock();
             let Some(pending) = state.pending.get(request_id) else {
                 return Err(ProviderError::invalid(
@@ -675,12 +1077,14 @@ impl AgentSession for AcpSession {
             if let Some(tool) = session_tool {
                 state.approved.insert(tool);
             }
-            (rpc_id, answer, cancel)
+            let seq = state.turn_seq;
+            (rpc_id, answer, cancel, seq)
         };
         self.core.process.respond(&rpc_id, answer).await?;
         if cancel {
-            // A denial that stops the turn: best effort, the answer is already sent.
-            let _ = self.core.request_cancel().await;
+            // A denial that stops the turn it belongs to (never a newer one): best effort,
+            // the answer is already sent.
+            let _ = self.core.request_cancel(seq).await;
         }
         Ok(())
     }
@@ -698,18 +1102,30 @@ impl AgentSession for AcpSession {
         if self.core.is_closed() {
             return Err(ProviderError::Closed);
         }
-        let running = {
+        let (running, dispatch, seq) = {
             let mut state = self.core.lock();
             let running = state.turn.is_some();
             if running {
                 state.stop.get_or_insert(StopCause::Interrupted);
+                if let Some(signal) = &state.prompt_stop {
+                    signal.send_replace(true);
+                }
             }
-            running
+            (running, state.dispatch, state.turn_seq)
         };
         if !running {
             return Ok(InterruptOutcome::default());
         }
-        self.core.request_cancel().await?;
+        match dispatch {
+            // Nothing written yet (the turn is still inside its hook): a `session/cancel`
+            // sent now would arrive BEFORE the prompt it is meant to cancel. `send_turn`
+            // sees `stop` at its own final check and ends the turn locally.
+            Dispatch::Idle => {},
+            // The prompt is in flight: the dispatch owner sends the cancel once the prompt
+            // is written, so the two can never be inverted.
+            Dispatch::Writing => {},
+            Dispatch::Written => self.core.request_cancel(seq).await?,
+        }
         // `turn_only` and `turn_and_tools` stop the same things here: ACP has one
         // cancellation, and no tool of its own to cut.
         Ok(InterruptOutcome {
@@ -803,6 +1219,9 @@ impl AgentSession for AcpSession {
                 return Ok(());
             }
             state.closed = true;
+            if let Some(signal) = state.prompt_stop.take() {
+                signal.send_replace(true);
+            }
             state.pending.clear();
             state.turn.is_some()
         };

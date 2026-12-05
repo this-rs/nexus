@@ -78,11 +78,11 @@
 //! | `sandbox` | `workspace` (`workspace-write` on `thread/start`, `{"type":"workspaceWrite"}` on `turn/start`; `plan_only` is `read-only` / `readOnly`; full access is never sent) |
 //! | `secret_isolation` | yes: allowlisted environment, MCP credentials by variable *name* (`env_vars`, `bearer_token_env_var`, `env_http_headers`), never on argv |
 //! | `per_session_mcp` | yes: one process per session, servers given by `-c mcp_servers.<name>.…` |
-//! | `hooks` | `none`: Codex hooks are command files, v1 has no relay executable (A40); `SessionSpec::hooks` is ignored with `provider_notice { hooks_not_supported }` first on `out_of_band()` |
+//! | `hooks` | `none`: the app-server carries no per-call callback — `item/started` is a notification emitted when the item starts and answered by nothing, and the only pre-execution gate is an approval request (a permission for the tools that ask, allow/deny only, no input replacement, no injection). `SessionSpec::hooks` is ignored and `provider_notice { hooks_not_supported }` names, point by point, the residual limit of each (`HOOK_POINT_LIMITS`, `docs/hooks-parity.md`) first on `out_of_band()` |
 //! | `subagents` | `separate_thread`: the README documents `collabToolCall` and events keyed by `threadId`; the adapter gives `parent` = the child thread id. Delivery of the child's events is NOT VERIFIED |
 //! | `compaction_signal` | yes (`contextCompaction` item), trigger `auto` |
 //! | `thinking` | yes (`reasoning` items and deltas); a model that emits none just emits no `thinking` |
-//! | `images` | no (A12) |
+//! | `images` | model/list `inputModalities` declaration, with `images_source=catalog`; absent/failed catalogue stays unknown, never a negative model verdict |
 //! | `tools` | yes (Codex's own tools and the session's MCP servers) |
 //! | `context_window` | the configured one (`configured`); never a default. The server's `modelContextWindow` is not read into the frozen snapshot |
 //! | `set_model_live`, `resume` | yes: the model is a sticky `turn/start` override; the token is `{"thread_id"}` |
@@ -115,9 +115,9 @@
 //!
 //! Listed in `docs/agent-contract.md` §5 (Codex paragraph).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -125,9 +125,10 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, McpServerSpec,
-    McpServerStatus, ModelInfo, PermissionScope, ProviderError, ProviderHealth, ProviderKind,
-    ResumeToken, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode, redact,
+    CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, HookPoint, HookPointLimit,
+    HookPoints, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope,
+    ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel, SessionSpec,
+    SubagentSupport, SystemPromptMode, hooks_not_supported_data, redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -138,6 +139,35 @@ pub mod transport;
 pub mod wire;
 
 pub use session::{CodexSession, policy_axes};
+
+/// The points of `SessionHooks` the app-server cannot serve, and why
+/// (`docs/hooks-parity.md`).
+///
+/// **Not served**: the tool/compaction loop. The only per-call event is
+/// `item/started`, a notification emitted when the item starts and answered by
+/// nothing: observing it is not controlling the call. The closest thing to a
+/// pre-execution gate is the approval request
+/// (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`,
+/// `item/permissions/requestApproval`, MCP elicitations): a **permission** for the
+/// commands, file changes and MCP calls that ask — a subset of the tools, allow/deny
+/// only, decided by the session's policy, never the host's hook table. `contextCompaction`
+/// is an announcement with no instruction channel, and `before_stop` is not carried by
+/// this adapter: the end of a turn is known once it completed, and keeping it going
+/// would mean opening another turn (see `docs/hooks-parity.md` §4).
+///
+/// **Served** (the boundaries the adapter composes itself, `Capabilities::hook_points`):
+/// `session_start` once at open, `user_prompt_submit` before `turn/start`, and
+/// `notification` when a call waits for a person.
+pub const HOOK_POINT_LIMITS: [(HookPoint, HookPointLimit); 5] = [
+    (HookPoint::BeforeTool, HookPointLimit::AnnouncementOnly),
+    (HookPoint::AfterTool, HookPointLimit::NoMidTurnInjection),
+    (
+        HookPoint::BeforeCompaction,
+        HookPointLimit::NoInstructionChannel,
+    ),
+    (HookPoint::BeforeStop, HookPointLimit::NotCarried),
+    (HookPoint::BeforeSubagentStop, HookPointLimit::NotCarried),
+];
 
 use transport::{Launch, Process};
 use wire::{
@@ -312,10 +342,19 @@ fn quote_for_shell(path: &Path) -> String {
     }
 }
 
+/// Capability facts are an inventory; picker visibility is a separate concern.
+#[derive(Default)]
+struct ModelCatalog {
+    models: Vec<ModelInfo>,
+    visible_ids: BTreeSet<String>,
+}
+
 /// The Codex provider: one instance of `codex app-server`, one process per session.
 pub struct CodexProvider {
     config: Arc<CodexConfig>,
     resolver: Arc<dyn CredentialResolver>,
+    /// Latest model catalogue declarations; empty/failed refresh clears stale evidence.
+    models: Mutex<Vec<ModelInfo>>,
 }
 
 impl std::fmt::Debug for CodexProvider {
@@ -337,6 +376,7 @@ impl CodexProvider {
         Self {
             config: Arc::new(config),
             resolver,
+            models: Mutex::new(Vec::new()),
         }
     }
 
@@ -423,13 +463,23 @@ impl CodexProvider {
         })
     }
 
-    async fn run_version(&self) -> Result<String, ProviderError> {
+    /// Runs `codex --version` with the SAME environment the app-server is launched with (the
+    /// caller builds it): a `codex` named by the session's PATH, not only the instance's, so
+    /// the version check and the session cannot pick two binaries (review of eb325).
+    async fn run_version(
+        &self,
+        program: std::path::PathBuf,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+    ) -> Result<String, ProviderError> {
         let launch = Launch {
-            program: self.config.program.clone(),
+            program,
             args: vec!["--version".to_owned()],
             env_policy: self.base_policy(&[]),
-            env: self.instance_env(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()),
+            env,
+            // The SAME cwd the app-server runs in, so a relative PATH entry resolves the version
+            // against the launch cwd too (review of 3db8122f).
+            cwd,
         };
         let mut command = transport::command(&launch);
         command
@@ -456,9 +506,18 @@ impl CodexProvider {
     /// The installed version, refused when it is older than
     /// [`MIN_APP_SERVER_VERSION`] (`Unsupported { app_server }`, what `health()`
     /// answers too): `open` and `resume` must not start an `app-server` the wire
-    /// types were never written for. Costs one `codex --version` per call.
-    async fn checked_version(&self) -> Result<String, ProviderError> {
-        let output = self.run_version().await?;
+    /// types were never written for. Costs one `codex --version` per call, run with the
+    /// caller's FINAL environment AND cwd (instance + session, same as the app-server) so it
+    /// versions the same binary from the same place.
+    async fn checked_version(
+        &self,
+        program: &std::path::Path,
+        env: &[(String, String)],
+        cwd: &std::path::Path,
+    ) -> Result<String, ProviderError> {
+        let output = self
+            .run_version(program.to_path_buf(), env.to_vec(), cwd.to_path_buf())
+            .await?;
         let found = parse_version(&output)
             .ok_or_else(|| ProviderError::protocol("`codex --version` printed no version"))?;
         let minimum = parse_version(MIN_APP_SERVER_VERSION).unwrap_or((0, 0, 0));
@@ -545,11 +604,11 @@ impl CodexProvider {
             .map_err(|_| ProviderError::protocol("malformed `initialize` result"))
     }
 
-    /// Asks a short-lived `codex app-server` for its models (`model/list`). One page:
-    /// the list is a picker, not an inventory. No thread, no model call. The whole
+    /// Asks a short-lived `codex app-server` for every page, including hidden facts.
+    /// Picker visibility is applied only by `catalog()`. No thread, no model call. The whole
     /// listing runs under [`LISTING_BUDGET`]; past it, it fails and `catalog()` keeps
     /// the configured names.
-    async fn live_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn live_models(&self) -> Result<ModelCatalog, ProviderError> {
         tokio::time::timeout(LISTING_BUDGET, self.list_models())
             .await
             .map_err(|_| ProviderError::Timeout {
@@ -557,9 +616,13 @@ impl CodexProvider {
             })?
     }
 
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
-        // Before any process: a codex too old for `app-server` would start its TUI.
-        self.checked_version().await?;
+    async fn list_models(&self) -> Result<ModelCatalog, ProviderError> {
+        // Before any process: a codex too old for `app-server` would start its TUI. The listing
+        // has no session, so it versions the instance's own environment (as it launches); its
+        // cwd is the server's (the home dir is created only just after).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        self.checked_version(&self.config.program, &self.instance_env(), &cwd)
+            .await?;
         self.ensure_home()?;
         let launch = Launch {
             program: self.config.program.clone(),
@@ -581,19 +644,17 @@ impl CodexProvider {
             serde_json::from_value::<InitializeResult>(init)
                 .map_err(|_| ProviderError::protocol("malformed `initialize` result"))?;
             process.notify("initialized", json!({})).await?;
-            process
-                .request("model/list", json!({}), PROBE_TIMEOUT)
-                .await
+            read_model_catalog(&process).await
         }
         .await;
         process.shutdown().await;
         guard.disarm();
-        Ok(parse_model_list(&listed?))
+        listed
     }
 
     async fn build(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         resume: Option<String>,
     ) -> Result<Arc<dyn AgentSession>, ProviderError> {
         // Refusals that need nothing from the disk, the network or a process.
@@ -613,11 +674,39 @@ impl CodexProvider {
                 ));
             }
         }
-        if !spec.cwd.is_dir() {
-            return Err(ProviderError::invalid("cwd is not a directory"));
-        }
-        // Before the credential is resolved or any process is started.
-        self.checked_version().await?;
+        // The roots must be EFFECTIVE before a process or a sandbox description exists
+        // (MESURED 04/12/2026, audit 401bf564): this installation's own project root is a
+        // symlink (`backend` → the real tree), Codex was handed the alias, and a sandbox
+        // policy that names an alias does not describe the paths a tool writes —
+        // `thread/start` carries `cwd`, `turn/start` carries `writableRoots`, and the
+        // filesystem answers with the resolved path. The person's authorized directory then
+        // looked unwritable, and nothing said why.
+        //
+        // A working directory that cannot be resolved REFUSES the opening by name, whatever a
+        // lexical reading would have guessed (a dangling alias must not become a grant the day
+        // its target appears). An extra directory that cannot be kept is dropped and announced
+        // through the `roots_resolved` notice: never silently granted, never silently ignored.
+        let roots = crate::agent::roots::resolve(&spec.cwd, &spec.extra_dirs)
+            .map_err(|problem| ProviderError::invalid(problem.to_string()))?;
+        spec.cwd = roots.cwd.clone();
+        spec.extra_dirs = roots.extra_dirs.clone();
+        // The version check runs with a CLOSED, minimal context so it sees the SAME PATH/cwd as
+        // the app-server — instance vars plus the session's own — but NEVER the MCP env (which
+        // carries generated credentials) and NEVER the API secret (added below). `codex
+        // --version` must not receive a token (review of 365dfad5).
+        let (version_env, mut env) =
+            split_launch_env(&self.instance_env(), &spec.env.set, &mcp.env);
+        // FREEZE the harness binary once from instance+session env/cwd, BEFORE the version check,
+        // so `--version` and the `app-server` run the SAME program. MCP PATH is server-scoped
+        // below: it must choose neither the harness nor its env-based interpreter.
+        let program = resolve_program(
+            &self.config.program,
+            &self.base_policy(&[]),
+            &version_env,
+            &spec.cwd,
+        );
+        self.checked_version(&program, &version_env, &spec.cwd)
+            .await?;
         let model = spec
             .model
             .clone()
@@ -627,11 +716,6 @@ impl CodexProvider {
             .resolve(&self.config.instance_id, &self.config.credential)
             .await?;
         self.ensure_home()?;
-
-        // Environment: the allowlist, then explicit variables only.
-        let mut env = self.instance_env();
-        env.extend(spec.env.set.iter().map(|(n, v)| (n.clone(), v.clone())));
-        env.extend(mcp.env.iter().map(|(n, v)| (n.clone(), v.clone())));
         if let Some(secret) = &secret {
             env.push((CODEX_API_KEY_ENV.to_owned(), secret.expose().to_owned()));
         }
@@ -642,22 +726,78 @@ impl CodexProvider {
         }
         args.push("app-server".to_owned());
         let launch = Launch {
-            program: self.config.program.clone(),
+            // The SAME frozen program the version check ran, not `config.program` re-resolved
+            // under the credential-bearing app env.
+            program,
             args,
             env_policy: self.base_policy(&spec.env.inherit),
             env,
             cwd: spec.cwd.clone(),
         };
         let (process, inbound) = Process::spawn(&launch)?;
-        match self.handshake(&process, &spec, model.clone(), resume).await {
+        let resuming = resume.is_some();
+        match self
+            .handshake(&process, &spec, model.clone(), resume, mcp.thread_config)
+            .await
+        {
             Ok(thread) => {
                 let (approval, sandbox) = session::policy_axes(spec.policy.mode);
+                let effective_model = thread.model.clone().or_else(|| model.clone());
+                // The frozen snapshot comes first: the hook notice below reads which
+                // points this provider serves, so it cannot be built before it. The
+                // catalogue refinement of `images` happens after the read, below.
+                let mut capabilities = self.capabilities(effective_model.as_deref());
+                capabilities.images = false;
+                capabilities.images_source = ImageSupportSource::Unknown;
                 let mut initial_events = Vec::new();
+                // Said once, at the opening: an alias was resolved, or an extra directory the
+                // host asked for is not part of this session (see `agent::roots`).
+                if let Some(data) = roots.notice_data() {
+                    initial_events.push(AgentEvent::ProviderNotice {
+                        kind: "roots_resolved".to_owned(),
+                        data,
+                    });
+                }
                 if spec.hooks.is_some() {
                     initial_events.push(AgentEvent::ProviderNotice {
                         kind: "hooks_not_supported".to_owned(),
-                        data: json!({ "provider": "codex" }),
+                        data: hooks_not_supported_data("codex", &capabilities, &HOOK_POINT_LIMITS),
                     });
+                }
+                // The hooks object is kept only if this provider serves one of its
+                // points here: a table nobody calls would be dead weight.
+                let hooks = spec.hooks.clone().filter(|_| {
+                    crate::agent::HookPoint::ALL
+                        .iter()
+                        .any(|point| capabilities.serves_hook(*point))
+                });
+                // Claude Code's `SessionStart` (contract v7), once, before the first
+                // turn: what it adds for the model waits for the first `turn/start`.
+                let mut session_context = None;
+                if let Some(hooks) = &hooks {
+                    let source = if resuming { "resume" } else { "startup" };
+                    let info = crate::agent::SessionStartInfo::new(source);
+                    match tokio::time::timeout(session::HOOK_TIMEOUT, hooks.session_start(&info))
+                        .await
+                    {
+                        Ok(reply) => {
+                            if let Some(message) = reply.system_text() {
+                                initial_events.push(AgentEvent::ProviderNotice {
+                                    kind: "hook_system_message".to_owned(),
+                                    data: json!({
+                                        "provider": "codex",
+                                        "hook": "session_start",
+                                        "message": message,
+                                    }),
+                                });
+                            }
+                            session_context = reply.context_text().map(str::to_owned);
+                        },
+                        Err(_) => initial_events.push(AgentEvent::ProviderNotice {
+                            kind: "hook_timeout".to_owned(),
+                            data: json!({ "provider": "codex", "hook": "session_start" }),
+                        }),
+                    }
                 }
                 if !spec.policy.allow.is_empty() || !spec.policy.deny.is_empty() {
                     initial_events.push(AgentEvent::ProviderNotice {
@@ -665,7 +805,6 @@ impl CodexProvider {
                         data: json!({ "applies_to": "approval requests" }),
                     });
                 }
-                let effective_model = thread.model.clone().or_else(|| model.clone());
                 initial_events.push(AgentEvent::SessionStarted {
                     provider_session_id: Some(thread.thread.id.clone()),
                     model: effective_model.clone(),
@@ -692,10 +831,30 @@ impl CodexProvider {
                         .collect(),
                     cwd: Some(spec.cwd.display().to_string()),
                 });
-                let capabilities = self.capabilities(model.as_deref());
+                // Learn declarations on THIS connection before freezing the snapshot.
+                // No model turn is sent; old/unresponsive servers leave images unknown.
+                // The bounded request cannot keep an otherwise usable session opening forever.
+                let models = read_model_catalog(&process)
+                    .await
+                    .unwrap_or_default()
+                    .models;
+                *self.models.lock().unwrap_or_else(PoisonError::into_inner) = models.clone();
+                if let Some(images) = models
+                    .iter()
+                    .find(|info| Some(&info.id) == effective_model.as_ref())
+                    .and_then(|info| info.supports_images)
+                {
+                    capabilities.images = images;
+                    capabilities.images_source = ImageSupportSource::Catalog;
+                }
+                let image_models = models
+                    .into_iter()
+                    .filter_map(|info| info.supports_images.map(|images| (info.id, images)))
+                    .collect();
                 let core = session::Core::start(
                     session::CoreParts {
                         capabilities,
+                        image_models,
                         process,
                         settings: Arc::clone(&self.config),
                         thread_id: thread.thread.id,
@@ -711,6 +870,8 @@ impl CodexProvider {
                         model: effective_model,
                         deltas: spec.deltas,
                         login_hint: Some(self.login_command()),
+                        hooks,
+                        session_context,
                         initial_events,
                     },
                     inbound,
@@ -730,6 +891,7 @@ impl CodexProvider {
         spec: &SessionSpec,
         model: Option<String>,
         resume: Option<String>,
+        config: serde_json::Map<String, serde_json::Value>,
     ) -> Result<ThreadResult, ProviderError> {
         let initialize = process
             .request(
@@ -743,6 +905,7 @@ impl CodexProvider {
         process.notify("initialized", json!({})).await?;
         let (approval, sandbox) = session::policy_axes(spec.policy.mode);
         let cwd = spec.cwd.display().to_string();
+        let config = (!config.is_empty()).then_some(config);
         let (method, params) = match resume {
             Some(thread_id) => (
                 "thread/resume",
@@ -752,6 +915,7 @@ impl CodexProvider {
                     model,
                     approval_policy: Some(approval),
                     sandbox: Some(sandbox),
+                    config,
                 }),
             ),
             None => {
@@ -769,6 +933,7 @@ impl CodexProvider {
                         model,
                         approval_policy: approval,
                         sandbox,
+                        config,
                         base_instructions: base,
                         developer_instructions: developer,
                     }),
@@ -842,7 +1007,11 @@ impl AgentProvider for CodexProvider {
     }
 
     async fn health(&self) -> ProviderHealth {
-        let output = match self.run_version().await {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let output = match self
+            .run_version(self.config.program.clone(), self.instance_env(), cwd)
+            .await
+        {
             Ok(output) => output,
             Err(error) => return ProviderHealth::unavailable(error),
         };
@@ -898,15 +1067,30 @@ impl AgentProvider for CodexProvider {
         // `model_not_found`). A listing that fails or is empty (no binary, no login)
         // leaves the configured names alone: the catalogue never errors because of it.
         let live = self.live_models().await.unwrap_or_default();
+        let live_ids: Vec<String> = live
+            .models
+            .iter()
+            .filter(|info| live.visible_ids.contains(&info.id))
+            .map(|info| info.id.clone())
+            .collect();
         let ids = merge_catalog(
             self.config.default_model.as_deref(),
             &self.config.models,
-            &live,
+            &live_ids,
         );
+        *self.models.lock().unwrap_or_else(PoisonError::into_inner) = live.models.clone();
         Ok(ids
             .into_iter()
+            .filter(|id| {
+                !live.models.iter().any(|info| &info.id == id) || live.visible_ids.contains(id)
+            })
             .map(|id| {
-                let mut info = ModelInfo::new(id.clone());
+                let mut info = live
+                    .models
+                    .iter()
+                    .find(|info| info.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| ModelInfo::new(id.clone()));
                 info.is_default = self.config.default_model.as_ref() == Some(&id);
                 info.pricing = self.config.prices.get(&id).copied();
                 info.context_window = self.config.context_window.map(|value| ContextWindow {
@@ -914,7 +1098,6 @@ impl AgentProvider for CodexProvider {
                     source: ContextWindowSource::Configured,
                 });
                 info.supports_tools = Some(true);
-                info.supports_images = Some(false);
                 info.supports_thinking = Some(true);
                 info
             })
@@ -937,9 +1120,30 @@ impl AgentProvider for CodexProvider {
         capabilities.compaction_signal = true;
         capabilities.thinking = true;
         capabilities.tools = true;
+        if let Some(images) = model.and_then(|model| {
+            self.models
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|info| info.id == model)
+                .and_then(|info| info.supports_images)
+        }) {
+            capabilities.images = images;
+            capabilities.images_source = ImageSupportSource::Catalog;
+        }
         capabilities.set_model_live = true;
-        // Hooks are `command`: `before_turn` is never asked, so no per-turn effort
-        // directive ever reaches a Codex session; the app-server's reasoning effort is a
+        // The tool/compaction loop stays `hooks: none` (`item/started` is an
+        // announcement nothing answers), but the adapter composes `thread/start`,
+        // `turn/start` and the permission asks itself: the lifecycle points served
+        // there are declared, one by one (contract v11, `HookPoint`).
+        capabilities.hook_points = Some(HookPoints {
+            session_start: true,
+            user_prompt_submit: true,
+            before_stop: false,
+            before_subagent_stop: false,
+            notification: true,
+        });
+        // `before_turn` is never asked: the app-server's reasoning effort is a
         // thread-level configuration, not a knob this session moves (contract v10).
         capabilities.reasoning_effort = false;
         capabilities.resume = true;
@@ -988,6 +1192,11 @@ pub struct McpLaunch {
     pub overrides: Vec<String>,
     /// Variables to set in the process environment (the secrets), by name.
     pub env: BTreeMap<String, String>,
+    /// Server-scoped PATH overrides, sent through the thread RPC, never argv.
+    ///
+    /// Keys must be dotted leaves: a partial nested `mcp_servers` table replaces
+    /// the CLI transport config rather than merging it (measured on 0.162.1).
+    pub thread_config: serde_json::Map<String, serde_json::Value>,
 }
 
 fn toml_string(text: &str) -> String {
@@ -1055,12 +1264,49 @@ fn env_name(parts: &[&str]) -> String {
         .collect()
 }
 
+type LaunchEnvironment = Vec<(String, String)>;
+
+/// Splits the launch environment of a session (HOST-TOOLCHAIN secret boundary, review of
+/// 365dfad5): the VERSION preflight gets a CLOSED minimal context — instance vars plus the
+/// session's own — so it sees the SAME PATH/cwd as the app-server but NEVER the MCP env's
+/// generated credentials. The APP-SERVER gets that PLUS the MCP credential env (and, later,
+/// the API secret). MCP PATH is server-scoped by `mcp_launch`, not added here: an env-based
+/// harness interpreter must not change after its preflight. A token must never reach
+/// `codex --version`.
+fn split_launch_env(
+    instance: &[(String, String)],
+    session: &std::collections::BTreeMap<String, String>,
+    mcp_env: &std::collections::BTreeMap<String, String>,
+) -> (LaunchEnvironment, LaunchEnvironment) {
+    let mut version = instance.to_vec();
+    version.extend(session.iter().map(|(n, v)| (n.clone(), v.clone())));
+    let mut app = version.clone();
+    app.extend(mcp_env.iter().map(|(n, v)| (n.clone(), v.clone())));
+    (version, app)
+}
+
+/// Resolves the codex binary ONCE from `env` + `cwd`, so `--version` and the `app-server` run the
+/// SAME program — the MCP env (which may set `PATH`) must not choose a different harness binary
+/// (review of 094da84e). An explicit `config.program` (with a separator) is used as-is.
+fn resolve_program(
+    config_program: &std::path::Path,
+    policy: &EnvPolicy,
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+) -> std::path::PathBuf {
+    let context = crate::transport::spawn::LaunchContext::from_env(env.iter().map(|(n, v)| (n, v)))
+        .with_cwd(cwd.to_path_buf());
+    context.resolve_program(config_program.as_os_str(), policy)
+}
+
 /// Builds the `-c` overrides and the secret environment of the MCP servers.
 ///
 /// Refuses (`invalid_request`, nothing echoed): a server name that is not
 /// `[A-Za-z0-9_-]`, an `args` entry or a URL that looks like a credential, a URL
 /// with user-info, a header name that is not a token, two stdio servers giving the
-/// same variable different values. A legacy SSE server is `Unsupported { mcp_sse }`.
+/// same credential variable different values. PATH is scoped independently to each
+/// stdio server through the thread config, not the harness environment. A legacy
+/// SSE server is `Unsupported { mcp_sse }`.
 pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch, ProviderError> {
     let bad = |detail: &str| Err(ProviderError::invalid(detail));
     let mut launch = McpLaunch::default();
@@ -1094,8 +1340,7 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                         .push(format!("{}={}", key("args"), toml_array(args)));
                 }
                 if !env.is_empty() {
-                    let names: Vec<String> = env.keys().cloned().collect();
-                    for name in &names {
+                    for name in env.keys() {
                         if name.is_empty()
                             || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         {
@@ -1103,6 +1348,12 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                         }
                     }
                     for (variable, value) in env {
+                        if crate::transport::spawn::is_path_var(variable) {
+                            launch
+                                .thread_config
+                                .insert(key("env.PATH"), serde_json::Value::String(value.clone()));
+                            continue;
+                        }
                         if owners.contains_key(variable) {
                             return bad(
                                 "an MCP environment variable collides with a generated one",
@@ -1117,9 +1368,18 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                             },
                         }
                     }
-                    launch
-                        .overrides
-                        .push(format!("{}={}", key("env_vars"), toml_array(&names)));
+                    let names: Vec<String> = env
+                        .keys()
+                        .filter(|name| !crate::transport::spawn::is_path_var(name))
+                        .cloned()
+                        .collect();
+                    if !names.is_empty() {
+                        launch.overrides.push(format!(
+                            "{}={}",
+                            key("env_vars"),
+                            toml_array(&names)
+                        ));
+                    }
                 }
             },
             McpServerSpec::Http { url, headers } => {
@@ -1220,9 +1480,191 @@ fn merge_catalog(default_model: Option<&str>, models: &[String], live: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::HookSupport;
+
+    /// HOOKS-PARITE: the notice names, per point, what the adapter does **not**
+    /// serve — and lists the lifecycle points it does serve (the boundaries it
+    /// composes itself). Dropping a point, or dressing the `item/started`
+    /// announcement up as a tool hook, must fail here and in the conformance suite
+    /// (`hors_tour`).
+    #[test]
+    fn the_hooks_notice_names_every_point_and_claims_none_honoured() {
+        let provider = CodexProvider::new(CodexConfig::new("codex-test"));
+        let caps: Capabilities = AgentProvider::capabilities(&provider, Some("gpt-fake"));
+        assert_eq!(caps.hooks, HookSupport::None);
+        let data = hooks_not_supported_data("codex", &caps, &HOOK_POINT_LIMITS);
+        assert_eq!(data["provider"], "codex");
+        let honoured: Vec<&str> = data["honored"]
+            .as_array()
+            .expect("honored")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            honoured,
+            vec!["session_start", "user_prompt_submit", "notification"]
+        );
+        let points = data["points"].as_object().expect("points");
+        assert_eq!(points.len(), 5);
+        for point in HookPoint::ALL {
+            assert_eq!(
+                points.contains_key(point.as_str()),
+                !honoured.contains(&point.as_str()),
+                "{point:?}"
+            );
+        }
+        assert_eq!(points["before_tool"], "announcement_only");
+        assert_eq!(points["after_tool"], "no_mid_turn_injection");
+        assert_eq!(points["before_compaction"], "no_instruction_channel");
+        assert_eq!(points["before_stop"], "not_carried");
+        assert_eq!(points["before_subagent_stop"], "not_carried");
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// The VERSION is read from the environment the caller passes (instance + session) AND from
+    /// its cwd: a `codex` named by a relative `bin` resolves against the cwd. An old helper is
+    /// rejected as UNSUPPORTED (not `cli_not_found` — a genuine preflight, not an ENOENT), a
+    /// supported one passes; the SAME PATH gives two verdicts under two cwds (review of 365dfad5).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_version_versions_the_passed_env_and_cwd_not_the_instance() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap(); // old codex at A/codex (0.1.0)
+        let b = tempfile::tempdir().unwrap(); // supported codex at B/bin/codex (0.200.0)
+        std::fs::create_dir_all(b.path().join("bin")).unwrap();
+        for (f, version) in [
+            (a.path().join("codex"), "0.1.0"),
+            (b.path().join("bin/codex"), "0.200.0"),
+        ] {
+            std::fs::write(&f, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = CodexConfig::new("inst");
+        config.program = "codex".into(); // bare -> resolved from the PASSED env PATH
+        let provider = CodexProvider::new(config);
+        let cwd = std::env::temp_dir();
+        // Simple absolute PATH: old is rejected as UNSUPPORTED (not a spawn ENOENT).
+        let old_env = vec![("PATH".to_string(), a.path().to_string_lossy().into_owned())];
+        let err = provider
+            .checked_version(&provider.config.program, &old_env, &cwd)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            "unsupported",
+            "an old codex is unsupported, not a missing CLI: {err:?}"
+        );
+        // A relative `bin` + cwd B: B/bin/codex (supported) wins.
+        let rel_env = vec![(
+            "PATH".to_string(),
+            format!("bin:{}", a.path().to_string_lossy().into_owned()),
+        )];
+        assert!(
+            provider
+                .checked_version(&provider.config.program, &rel_env, b.path())
+                .await
+                .is_ok(),
+            "cwd B resolves the relative bin -> B/bin/codex (supported)"
+        );
+        // The SAME PATH + cwd A: A/bin is absent, the absolute A/codex (old) is unsupported.
+        let err = provider
+            .checked_version(&provider.config.program, &rel_env, a.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            "unsupported",
+            "cwd A resolves the absolute A/codex (old): {err:?}"
+        );
+    }
+
+    /// The VERSION preflight must NOT carry the MCP env's generated credentials, while the
+    /// app-server must: a synthetic canary key (invented value, never a real secret) proves the
+    /// split (review of 365dfad5).
+    #[test]
+    fn split_launch_env_keeps_mcp_credentials_out_of_the_version_env() {
+        let instance = vec![("CODEX_HOME".to_string(), "/tmp/codex-home".to_string())];
+        let mut session = std::collections::BTreeMap::new();
+        session.insert("PATH".to_string(), "/session/bin".to_string());
+        let mut mcp = std::collections::BTreeMap::new();
+        mcp.insert("NEXUS_MCP_CANARY".to_string(), "invented-token".to_string());
+        let (version, app) = split_launch_env(&instance, &session, &mcp);
+        let has = |env: &[(String, String)]| env.iter().any(|(n, _)| n == "NEXUS_MCP_CANARY");
+        assert!(
+            !has(&version),
+            "the version env must not carry the MCP credential"
+        );
+        assert!(has(&app), "the app-server env carries it");
+        assert!(
+            version
+                .iter()
+                .any(|(n, v)| n == "PATH" && v == "/session/bin"),
+            "the session PATH is in the version env (same PATH as the app-server)"
+        );
+    }
+
+    /// The PREFLIGHT CHILD PROCESS observes the closed minimal context: a shim `codex --version`
+    /// dumps the NAMES of its environment variables, and a synthetic canary (invented, never a
+    /// real secret) is ABSENT from the version env and PRESENT in the app env — observed in the
+    /// child, not read from a private field (review of 9280d17c).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_version_child_process_does_not_see_mcp_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = tempfile::tempdir().unwrap();
+        let dumps = tempfile::tempdir().unwrap();
+        let codex = shim.path().join("codex");
+        std::fs::write(
+            &codex,
+            "#!/bin/sh\nenv | sed 's/=.*//' > \"$NEXUS_DUMP\" 2>/dev/null\necho 0.200.0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = CodexConfig::new("inst");
+        config.program = codex; // absolute shim -> run_version executes it directly
+        let provider = CodexProvider::new(config);
+        let instance = vec![("CODEX_HOME".to_string(), "/tmp/codex-home".to_string())];
+        let mut session = std::collections::BTreeMap::new();
+        session.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let mut mcp = std::collections::BTreeMap::new();
+        mcp.insert("NEXUS_MCP_CANARY".to_string(), "invented-token".to_string());
+        let (version, app) = split_launch_env(&instance, &session, &mcp);
+        let cwd = std::env::temp_dir();
+        // Version env: the canary name must NOT reach `codex --version`.
+        let version_dump = dumps.path().join("version");
+        let mut version_env = version;
+        version_env.push((
+            "NEXUS_DUMP".to_string(),
+            version_dump.to_string_lossy().into_owned(),
+        ));
+        let _ = provider
+            .run_version(provider.config.program.clone(), version_env, cwd.clone())
+            .await
+            .unwrap();
+        let version_names = std::fs::read_to_string(&version_dump).unwrap();
+        assert!(
+            !version_names.contains("NEXUS_MCP_CANARY"),
+            "the version child must not see the MCP credential: {version_names:?}"
+        );
+        // App env: the canary name IS there (the app-server needs it).
+        let app_dump = dumps.path().join("app");
+        let mut app_env = app;
+        app_env.push((
+            "NEXUS_DUMP".to_string(),
+            app_dump.to_string_lossy().into_owned(),
+        ));
+        let _ = provider
+            .run_version(provider.config.program.clone(), app_env, cwd)
+            .await
+            .unwrap();
+        let app_names = std::fs::read_to_string(&app_dump).unwrap();
+        assert!(
+            app_names.contains("NEXUS_MCP_CANARY"),
+            "the app-server env carries the MCP credential: {app_names:?}"
+        );
     }
 
     /// Measured: the server lists 8 models, the configuration declared `gpt-6.2-astra`
@@ -1322,6 +1764,86 @@ mod tests {
         assert_eq!(parse_version("codex"), None);
         assert_eq!(parse_version("1.2"), None);
         assert!(parse_version("codex-cli 0.38.0") < parse_version(MIN_APP_SERVER_VERSION));
+    }
+
+    #[test]
+    fn mcp_paths_are_scoped_per_server_not_added_to_the_harness_or_argv() {
+        let path_name = if cfg!(windows) { "Path" } else { "PATH" };
+        let servers = [
+            ("one", "/server-one/bin"),
+            ("two", "/server-two/bin"),
+            ("empty", ""),
+        ]
+        .into_iter()
+        .map(|(name, path)| {
+            (
+                name.to_owned(),
+                McpServerSpec::Stdio {
+                    command: "server-helper".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env: BTreeMap::from([
+                        (path_name.to_owned(), path.to_owned()),
+                        ("MCP_CANARY".to_owned(), "invented-token".to_owned()),
+                    ]),
+                },
+            )
+        })
+        .collect();
+        let launch = mcp_launch(&servers).unwrap();
+        assert_eq!(
+            launch.thread_config,
+            serde_json::Map::from_iter([
+                ("mcp_servers.one.env.PATH".into(), json!("/server-one/bin")),
+                ("mcp_servers.two.env.PATH".into(), json!("/server-two/bin")),
+                ("mcp_servers.empty.env.PATH".into(), json!("")),
+            ]),
+        );
+        assert!(
+            !launch
+                .env
+                .keys()
+                .any(|name| crate::transport::spawn::is_path_var(name))
+        );
+        assert_eq!(launch.env["MCP_CANARY"], "invented-token");
+        let argv = launch.overrides.join("\n");
+        assert!(!argv.contains("/server-one/bin"));
+        assert!(!argv.contains("/server-two/bin"));
+        assert!(!argv.contains("invented-token"));
+        for server in ["one", "two", "empty"] {
+            assert!(argv.contains(&format!("mcp_servers.{server}.env_vars=[\"MCP_CANARY\"]")));
+            assert!(argv.contains(&format!("mcp_servers.{server}.command=\"server-helper\"")));
+        }
+    }
+
+    #[test]
+    fn mcp_path_matching_uses_the_host_platform_case_rules() {
+        let servers = BTreeMap::from([(
+            "one".to_owned(),
+            McpServerSpec::Stdio {
+                command: "server-helper".to_owned(),
+                args: Vec::new(),
+                env: ["PATH", "Path", "pAtH", "path"]
+                    .into_iter()
+                    .map(|name| (name.to_owned(), "same-value".to_owned()))
+                    .collect(),
+            },
+        )]);
+        let launch = mcp_launch(&servers).unwrap();
+        assert_eq!(launch.thread_config.len(), 1);
+        assert_eq!(
+            launch.thread_config["mcp_servers.one.env.PATH"],
+            "same-value"
+        );
+        assert!(!launch.env.contains_key("PATH"));
+        if cfg!(windows) {
+            assert!(launch.env.is_empty());
+            assert!(!launch.overrides.iter().any(|arg| arg.contains("env_vars")));
+        } else {
+            assert_eq!(launch.env.len(), 3);
+            for name in ["Path", "pAtH", "path"] {
+                assert_eq!(launch.env[name], "same-value");
+            }
+        }
     }
 
     #[test]
@@ -1457,26 +1979,99 @@ mod tests {
 
 /// The model ids of a `model/list` result: `data` (or `models`), each entry's `model`
 /// or `id`. Hidden entries are left out. Anything else yields nothing.
+#[cfg(test)]
 fn parse_model_list(result: &Value) -> Vec<String> {
-    let entries = result
+    let catalog = parse_model_metadata(result);
+    catalog
+        .models
+        .into_iter()
+        .filter(|info| catalog.visible_ids.contains(&info.id))
+        .map(|info| info.id)
+        .collect()
+}
+
+/// Read every page under ONE global budget. Hidden entries are facts about named
+/// models, never a reason to disable their images or expose them in the picker.
+async fn read_model_catalog(process: &Process) -> Result<ModelCatalog, ProviderError> {
+    tokio::time::timeout(LISTING_BUDGET, async {
+        let mut catalog = ModelCatalog::default();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut params = json!({"includeHidden": true});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let result = process
+                .request("model/list", params, LISTING_BUDGET)
+                .await?;
+            let page = parse_model_metadata(&result);
+            catalog.models.extend(page.models);
+            catalog.visible_ids.extend(page.visible_ids);
+            let next = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let Some(next) = next else {
+                break;
+            };
+            if !seen.insert(next.to_owned()) || seen.len() >= 64 {
+                return Err(ProviderError::protocol(
+                    "model/list pagination did not terminate",
+                ));
+            }
+            cursor = Some(next.to_owned());
+        }
+        Ok(catalog)
+    })
+    .await
+    .map_err(|_| ProviderError::Timeout {
+        after_ms: u64::try_from(LISTING_BUDGET.as_millis()).unwrap_or(u64::MAX),
+    })?
+}
+
+/// Missing modalities are unknown, not a negative declaration or a vision test.
+fn parse_model_metadata(result: &Value) -> ModelCatalog {
+    let mut catalog = ModelCatalog::default();
+    for entry in result
         .get("data")
         .or_else(|| result.get("models"))
-        .and_then(Value::as_array);
-    entries
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|e| e.get("hidden").and_then(Value::as_bool) != Some(true))
-        .filter_map(|e| {
-            e.get("model")
-                .or_else(|| e.get("id"))
-                .and_then(Value::as_str)
-                // An empty or blank id is not a model: letting one through would make
-                // `merge_catalog` take a live list that names nothing, and the whole
-                // catalogue would collapse to that blank entry.
-                .filter(|id| !id.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .collect()
+    {
+        let Some(id) = entry
+            .get("model")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
+            continue;
+        };
+        let mut info = ModelInfo::new(id);
+        info.display_name = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        info.input_modalities = entry
+            .get("inputModalities")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            });
+        info.supports_images = info
+            .input_modalities
+            .as_ref()
+            .map(|items| items.iter().any(|item| item == "image"));
+        if entry.get("hidden").and_then(Value::as_bool) != Some(true) {
+            catalog.visible_ids.insert(info.id.clone());
+        }
+        catalog.models.push(info);
+    }
+    catalog
 }
 
 #[cfg(test)]

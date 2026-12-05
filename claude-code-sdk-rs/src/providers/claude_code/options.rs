@@ -9,11 +9,13 @@ use serde_json::Value;
 
 use super::policy_map::translate_policy;
 use crate::agent::{
-    Capabilities, ContextWindow, CostBasis, HookSupport, McpServerSpec, ModelInfo, PermissionScope,
-    ProviderError, ProviderKind, SandboxLevel, SessionSpec, SubagentSupport, SystemPromptMode,
+    Capabilities, ContextWindow, CostBasis, HookSupport, ImageSupportSource, McpServerSpec,
+    ModelInfo, PermissionScope, ProviderError, ProviderKind, SandboxLevel, SessionSpec,
+    SubagentSupport, SystemPromptMode,
 };
 use crate::transport::EnvPolicy;
 use crate::transport::remote::RemoteHost;
+use crate::transport::spawn::LaunchContext;
 use crate::types::{ClaudeCodeOptions, McpServerConfig, PermissionMode, SettingSource};
 
 /// Tool name the CLI is told to route permission prompts to: the control
@@ -47,6 +49,16 @@ pub struct ClaudeCodeConfig {
     /// Environment handed to the CLI. Default [`EnvPolicy::claude_code`]: an
     /// allowlist, so the CLI does not inherit the host's secrets.
     pub env_policy: EnvPolicy,
+    /// Optional non-secret PATH/cwd for the local instance's `health()` probe.
+    /// This does not override a session's environment or cwd: each opening is
+    /// resolved separately from its [`SessionSpec`]. A successful instance probe
+    /// does not attest every future session directory. `None` keeps the historical
+    /// host-context probe. Ignored for a remote instance or custom client factory.
+    /// An explicit context must pin its cwd with [`LaunchContext::with_cwd`];
+    /// that cwd must be absolute and an existing directory at the preflight check.
+    /// An incomplete/invalid context is refused, not guessed from a later cwd.
+    /// This does not guarantee that the filesystem remains unchanged after checking.
+    pub health_context: Option<LaunchContext>,
     /// Write the MCP configuration to a private file instead of the command
     /// line. Default `true`.
     pub mcp_config_via_file: bool,
@@ -73,6 +85,7 @@ impl Default for ClaudeCodeConfig {
             id: "claude-code".to_owned(),
             cli_path: None,
             env_policy: EnvPolicy::claude_code(),
+            health_context: None,
             mcp_config_via_file: true,
             cost_basis: CostBasis::Reported,
             context_window: None,
@@ -118,6 +131,7 @@ impl ClaudeCodeConfig {
         capabilities.compaction_signal = true;
         capabilities.thinking = true;
         capabilities.images = true;
+        capabilities.images_source = ImageSupportSource::Adapter;
         capabilities.tools = true;
         capabilities.context_window = model
             .and_then(|model| self.models.iter().find(|info| info.id == model))
@@ -356,6 +370,7 @@ mod tests {
                 "compaction_model": false,
                 "thinking": true,
                 "images": true,
+                "images_source": "adapter",
                 "tools": true,
                 "set_model_live": true,
                 // v10: the CLI's effort is a launch setting — no control request moves it, so a
@@ -379,6 +394,33 @@ mod tests {
         let mut config = ClaudeCodeConfig::default();
         config.mcp_config_via_file = false;
         assert!(!config.capabilities(None).secret_isolation);
+    }
+
+    #[test]
+    fn health_context_is_opt_in_and_does_not_replace_session_coordinates() {
+        let mut config = ClaudeCodeConfig::default();
+        assert!(config.health_context.is_none());
+        config.cli_path = Some(PathBuf::from("claude"));
+        config.health_context =
+            Some(LaunchContext::from_path(Some("/instance/bin".into())).with_cwd("/instance"));
+        let mut spec = SessionSpec::new("/session");
+        spec.env
+            .set
+            .insert("PATH".into(), "bin:/session/tools".into());
+        spec.env.set.insert("SESSION_ONLY".into(), "canary".into());
+        let options = build_options(&config, &spec, None).unwrap();
+        assert_eq!(options.cli_path, Some(PathBuf::from("claude")));
+        assert_eq!(options.cwd, Some(PathBuf::from("/session")));
+        assert_eq!(
+            options.env.get("PATH").map(String::as_str),
+            Some("bin:/session/tools")
+        );
+        assert_eq!(
+            options.env.get("SESSION_ONLY").map(String::as_str),
+            Some("canary")
+        );
+        assert_eq!(options.env.len(), 2);
+        assert_eq!(options.env_policy, EnvPolicy::claude_code());
     }
 
     #[test]

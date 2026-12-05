@@ -12,6 +12,7 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,10 +20,11 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, Capabilities, CostBasis, EventStream,
-    HealthStatus, HookSupport, InterruptScope, McpServerSpec, ModelPrice, PermissionDecision,
-    PermissionScope, PolicyMode, ProviderError, ProviderKind, ResumeToken, SandboxLevel,
-    SessionSpec, StopReason, SubagentSupport, SystemPromptMode, SystemPromptSpec, ToolCategory,
-    ToolPolicy, TurnInput,
+    HealthStatus, HookReply, HookSupport, InterruptScope, McpServerSpec, ModelPrice,
+    NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo, ProviderError,
+    ProviderKind, ResumeToken, SandboxLevel, SessionHooks, SessionSpec, SessionStartInfo,
+    StopReason, SubagentSupport, SystemPromptMode, SystemPromptSpec, ToolCategory, ToolPolicy,
+    TurnInput,
 };
 use nexus_claude::providers::acp::wire;
 use nexus_claude::providers::acp::{AcpConfig, AcpProvider, SUPPORTED_PROTOCOL_VERSION};
@@ -360,6 +362,10 @@ async fn the_acp_adapter_passes_the_conformance_suite() {
     assert!(caps.resume && caps.interactive_permissions && caps.per_session_mcp && caps.tools);
     assert!(caps.thinking, "declared by the configuration of the target");
     assert!(!caps.tool_cancel && !caps.images && !caps.native_question && !caps.background_tasks);
+    assert_eq!(
+        caps.images_source,
+        nexus_claude::agent::ImageSupportSource::Reported
+    );
     assert!(!caps.set_model_live && !caps.compaction_signal);
     assert_eq!(caps.hooks, HookSupport::None);
     assert_eq!(caps.subagents, SubagentSupport::None);
@@ -1336,7 +1342,7 @@ async fn a_malformed_prompt_result_ends_the_turn_with_a_protocol_error_and_the_s
         .open(spec)
         .await
         .expect("the session opens");
-    let events = turn(&*session).await;
+    let events = send_bounded(&*session, TurnInput::text("go")).await;
     let AgentEvent::Done {
         stop_reason,
         is_error,
@@ -1994,6 +2000,21 @@ const FAKE_ACP_BARE: &[&str] = &[
     "resume",
     "cost",
     "context_window",
+    "images_source",
+    // Granular proofs, one per claim this field makes:
+    // - the declaration itself: `hors_tour` (the notice's `honored` equals
+    //   `serves_hook` point by point, so a served point cannot be declared absent);
+    // - `session_start` served: `the_session_and_prompt_context_reach_the_first_prompt`
+    //   (START-CTX opens the first prompt) and
+    //   `the_session_start_context_is_consumed_once…` on Codex;
+    // - `user_prompt_submit` served: `a_blocked_prompt_sends_no_session_prompt` (blocked
+    //   ⇒ no prompt, `done { num_turns: 0 }`) and
+    //   `a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot`;
+    // - `notification` served: `a_permission_ask_notifies_the_hook_once`;
+    // - `before_stop` / `before_subagent_stop` NOT served: named `not_carried` by the
+    //   same `hors_tour` partition.
+    // Present and exercised, therefore bare — not a fallback.
+    "hook_points",
 ];
 
 /// The [`Capabilities`] fields the suite proves *through their written §5
@@ -2081,4 +2102,780 @@ fn the_matrix_says_fake_acp_is_verified_for_exactly_what_the_suite_proves() {
         "fake_acp.verified_behaviours must be exactly what the suite proves: a \
          name claimed without a proof, or a proof without a claim, fails the gate"
     );
+}
+
+/// `send_turn` under a deadline: a turn that deadlocks (the blocked path re-entering
+/// the state lock, for instance) must fail the test, not hang the CI.
+async fn send_bounded(session: &dyn AgentSession, input: TurnInput) -> Vec<AgentEvent> {
+    let stream = tokio::time::timeout(Duration::from_secs(10), session.send_turn(input))
+        .await
+        .expect("send_turn returns (a deadlock would hang the test)")
+        .expect("send_turn");
+    collect(stream).await
+}
+
+// ---------------------------------------------------------------------------
+// HOOKS-PARITE — the lifecycle points this adapter composes itself
+// ---------------------------------------------------------------------------
+
+/// Counts the lifecycle points the adapter asks, and answers what the test wants.
+#[derive(Default)]
+struct LifecycleHooks {
+    block: Option<String>,
+    prompt_context: Option<String>,
+    session_context: Option<String>,
+    system_message: Option<String>,
+    session_starts: AtomicU32,
+    prompts: AtomicU32,
+    notifications: AtomicU32,
+    /// When set, `user_prompt_submit` waits on `gate` before answering: the test holds
+    /// the hook open and decides when it resumes (interrupt, abort).
+    blocking: std::sync::atomic::AtomicBool,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+#[async_trait]
+impl SessionHooks for LifecycleHooks {
+    async fn session_start(&self, _info: &SessionStartInfo) -> HookReply {
+        self.session_starts.fetch_add(1, Ordering::SeqCst);
+        let mut reply = HookReply::none();
+        reply.additional_context = self.session_context.clone();
+        reply.system_message = self.system_message.clone();
+        reply
+    }
+
+    async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        if self.blocking.load(Ordering::SeqCst)
+            && let Some(gate) = &self.gate
+        {
+            let _ = gate.acquire().await;
+        }
+        let mut reply = HookReply::none();
+        reply.block = self.block.clone();
+        reply.additional_context = self.prompt_context.clone();
+        // Also on the PROMPT point: the `hook_system_message` the test asserts on must be
+        // emitted while the turn is reserved (it reaches the returned stream), not at the
+        // session's opening where it goes out of band.
+        reply.system_message = self.system_message.clone();
+        reply
+    }
+
+    async fn notification(&self, _info: &NotificationInfo) {
+        self.notifications.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn text_blocks(prompt: &Value) -> Vec<&str> {
+    prompt
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A first prompt callback with NO release path. Its drop witness distinguishes
+/// preemption from the hook timeout or a callback the test quietly let finish.
+struct NeverAnswerFirstPrompt {
+    entered: tokio::sync::Semaphore,
+    prompts: AtomicU32,
+    dropped: AtomicU32,
+}
+
+impl NeverAnswerFirstPrompt {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            prompts: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+        }
+    }
+}
+
+struct PendingPromptDrop<'a>(&'a AtomicU32);
+
+impl Drop for PendingPromptDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SessionHooks for NeverAnswerFirstPrompt {
+    async fn user_prompt_submit(&self, _prompt: &PromptInfo) -> HookReply {
+        if self.prompts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _drop_witness = PendingPromptDrop(&self.dropped);
+            self.entered.add_permits(1);
+            return std::future::pending::<HookReply>().await;
+        }
+        HookReply::none()
+    }
+}
+
+/// Drive the OWNED send future until the never-returning callback has entered.
+/// No task is spawned/detached; dropping the Box::pin below really drops send_turn.
+async fn wait_for_never_answering_hook<F>(
+    hooks: &NeverAnswerFirstPrompt,
+    sending: std::pin::Pin<&mut F>,
+) where
+    F: std::future::Future<Output = Result<EventStream, ProviderError>>,
+{
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            permit = hooks.entered.acquire() => {
+                permit.expect("the entry semaphore stays open").forget();
+            }
+            _ = sending => panic!("send_turn returned before the pending callback entered"),
+        }
+    })
+    .await
+    .expect("the first prompt hook enters under a deadline");
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 0);
+}
+
+/// HOOKS-PARITE: a blocked `user_prompt_submit` ends the turn **before**
+/// `session/prompt`. The fake records every request it receives: none is a prompt.
+#[tokio::test]
+async fn a_blocked_prompt_sends_no_session_prompt() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        block: Some("the graph refuses this prompt".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+    let events = turn(&*session).await;
+    assert!(
+        staging.requests("session/prompt").is_empty(),
+        "a blocked prompt must send no `session/prompt`, got {:?}",
+        staging.requests("session/prompt")
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderNotice { kind, .. } if kind == "prompt_blocked"
+        )),
+        "{events:?}"
+    );
+    match done(&events) {
+        AgentEvent::Done {
+            num_turns,
+            result_text,
+            is_error,
+            ..
+        } => {
+            assert_eq!(*num_turns, 0);
+            assert!(!*is_error);
+            let text = result_text.as_deref().unwrap_or_default();
+            assert!(
+                text.starts_with("UserPromptSubmit operation blocked by hook:"),
+                "{text}"
+            );
+        },
+        other => panic!("expected a `done`, got {other:?}"),
+    }
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: `session_start`'s context opens the first `session/prompt` (a
+/// leading text block, beside the system prompt's), and `user_prompt_submit`'s
+/// follows the prompt.
+#[tokio::test]
+async fn the_session_and_prompt_context_reach_the_first_prompt() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        session_context: Some("START-CTX".into()),
+        prompt_context: Some("TURN-CTX".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+    let _ = send_bounded(&*session, TurnInput::text("go")).await;
+    let prompts = staging.requests("session/prompt");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "one turn, one `session/prompt`: {prompts:?}"
+    );
+    let texts = text_blocks(&prompts[0]["params"]["prompt"]);
+    assert_eq!(
+        texts,
+        vec!["START-CTX", "go", "TURN-CTX"],
+        "session_start opens the prompt, user_prompt_submit follows it"
+    );
+    assert_eq!(hooks.session_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: a call that waits for a person tells the host once
+/// (`notification`, `permission_prompt`), without the turn waiting for it.
+#[tokio::test]
+async fn a_permission_ask_notifies_the_hook_once() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks::default());
+    let mut spec = staging.spec("permission_accordee");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+    let mut stream = session
+        .send_turn(TurnInput::text("go"))
+        .await
+        .expect("send_turn");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("an event in time")
+            .expect("the stream is open");
+        if let AgentEvent::PermissionAsk { request_id, .. } = &event {
+            session
+                .answer_permission(request_id, PermissionDecision::allow_once())
+                .await
+                .expect("answer_permission");
+            break;
+        }
+        assert!(!event.is_terminal(), "the turn ended before the ask");
+    }
+    let _ = collect(stream).await;
+    for _ in 0..200 {
+        if hooks.notifications.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        hooks.notifications.load(Ordering::SeqCst),
+        1,
+        "one permission ask, one notification"
+    );
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: a blocking hook that also carries a `system_message` keeps
+/// everything on the ONE stream the turn reserved — the message first, then
+/// `prompt_blocked`, then `done { num_turns: 0 }` — no `session/prompt` leaves, and
+/// the slot is free for the next turn.
+#[tokio::test]
+async fn a_blocked_prompt_keeps_the_hook_message_and_frees_the_slot() {
+    let staging = Staging::new();
+    let hooks = Arc::new(LifecycleHooks {
+        block: Some("stop".into()),
+        prompt_context: Some("never delivered".into()),
+        system_message: Some("say this to the user".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let events = send_bounded(&*session, TurnInput::text("go")).await;
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderNotice { kind, .. } => Some(kind.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec!["hook_system_message", "prompt_blocked"],
+        "the hook's message keeps its place on the returned stream: {events:?}"
+    );
+    assert!(matches!(
+        done(&events),
+        AgentEvent::Done { num_turns: 0, .. }
+    ));
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert!(staging.requests("session/prompt").is_empty());
+
+    let again = send_bounded(&*session, TurnInput::text("go again")).await;
+    assert!(matches!(
+        done(&again),
+        AgentEvent::Done { num_turns: 0, .. }
+    ));
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert!(
+        staging.requests("session/prompt").is_empty(),
+        "still no session/prompt"
+    );
+    let _ = session.close().await;
+}
+
+/// Unlike the older semaphore test, the callback is NEVER released. An interrupt
+/// must drop it and finish the reserved stream before the adapter's 30s hook timeout.
+/// This is a fake-process timing oracle, not a real provider/account measurement.
+#[tokio::test]
+async fn an_interrupt_preempts_a_prompt_hook_that_never_returns() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    assert!(staging.requests("session/prompt").is_empty());
+    assert!(staging.requests("session/cancel").is_empty());
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.interrupt(InterruptScope::TurnOnly),
+    )
+    .await
+    .expect("interrupt itself must not wait for the pending callback")
+    .expect("interrupt");
+    let stream = match tokio::time::timeout(Duration::from_secs(2), sending.as_mut()).await {
+        Ok(result) => result.expect("interruption returns the reserved stream, not Closed/Timeout"),
+        Err(_) => {
+            // On the expected pre-fix failure, drop our OWN future before closing the
+            // fake. Never detach a task or leave the callback alive after a red test.
+            drop(sending);
+            tokio::time::timeout(Duration::from_secs(5), session.close())
+                .await
+                .expect("the fake closes after the owned future is dropped")
+                .expect("close");
+            panic!("interrupt did not preempt the never-returning prompt hook within 2s");
+        },
+    };
+    drop(sending);
+    let events = tokio::time::timeout(Duration::from_secs(2), collect(stream))
+        .await
+        .expect("the interrupted reserved stream terminates promptly");
+    assert_eq!(
+        hooks.dropped.load(Ordering::SeqCst),
+        1,
+        "the callback future was dropped"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Interrupted,
+                num_turns: 0,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "the interrupted pre-dispatch turn has a real, non-error terminal: {events:?}"
+    );
+    assert!(
+        staging.requests("session/prompt").is_empty(),
+        "no dispatch for the interrupted prompt"
+    );
+    assert!(
+        staging.requests("session/cancel").is_empty(),
+        "no cancel can precede a dispatch"
+    );
+
+    let next = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(
+        next.iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&next),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "a real second turn must complete, not merely be admitted: {next:?}"
+    );
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        staging.requests("session/prompt").len(),
+        1,
+        "only the second turn was dispatched"
+    );
+    assert!(staging.requests("session/cancel").is_empty());
+    session.close().await.expect("close");
+}
+
+/// Abandon the OWNED future while the callback is pending and before any write.
+/// This proves pre-dispatch RAII only; it does NOT claim an abandoned wire write,
+/// stdin backpressure, a discarded returned EventStream, or post-send ownership.
+#[tokio::test]
+async fn dropping_send_turn_during_a_never_returning_hook_releases_the_slot() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    assert!(staging.requests("session/prompt").is_empty());
+    drop(sending);
+    assert_eq!(
+        hooks.dropped.load(Ordering::SeqCst),
+        1,
+        "drop reaches the pending callback"
+    );
+    assert!(
+        staging.requests("session/prompt").is_empty(),
+        "drop before dispatch writes no prompt"
+    );
+    assert!(
+        staging.requests("session/cancel").is_empty(),
+        "drop alone is not a wire cancel"
+    );
+
+    let next = send_bounded(&*session, TurnInput::text("again")).await;
+    assert!(
+        next.iter()
+            .all(|event| !matches!(event, AgentEvent::Error { .. }))
+    );
+    assert!(
+        matches!(
+            done(&next),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "drop releases the reservation for a real second completed turn: {next:?}"
+    );
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(staging.requests("session/prompt").len(), 1);
+    assert!(staging.requests("session/cancel").is_empty());
+    session.close().await.expect("close");
+}
+
+/// Close also preempts the pending callback. Do NOT poll the send future while
+/// close runs: the signal must still be observable when that future resumes.
+#[tokio::test]
+async fn closing_a_session_preempts_a_prompt_hook_that_never_returns() {
+    let staging = Staging::new();
+    let hooks = Arc::new(NeverAnswerFirstPrompt::new());
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+    let mut sending = Box::pin(session.send_turn(TurnInput::text("go")));
+    wait_for_never_answering_hook(&hooks, sending.as_mut()).await;
+    tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .expect("close itself does not wait for the pending callback")
+        .expect("close");
+    let result = tokio::time::timeout(Duration::from_secs(2), sending.as_mut())
+        .await
+        .expect("close preempts the never-returning callback promptly");
+    let error = result
+        .err()
+        .expect("a closed session cannot return a turn stream");
+    assert_eq!(error, ProviderError::Closed);
+    drop(sending);
+    assert_eq!(hooks.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1);
+    assert!(staging.requests("session/prompt").is_empty());
+    assert!(staging.requests("session/cancel").is_empty());
+}
+
+/// HOOKS-PARITE: an `interrupt` that lands while `user_prompt_submit` runs ends the
+/// turn **before** any `session/prompt` — no `session/cancel` sent ahead of a prompt
+/// that does not exist — and the slot is released for the next turn.
+#[tokio::test]
+async fn an_interrupt_during_the_hook_ends_the_turn_without_any_rpc() {
+    let staging = Staging::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let hooks = Arc::new(LifecycleHooks {
+        blocking: std::sync::atomic::AtomicBool::new(true),
+        gate: Some(Arc::clone(&gate)),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let sending = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if hooks.prompts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(hooks.prompts.load(Ordering::SeqCst), 1, "the hook ran");
+
+    session
+        .interrupt(InterruptScope::TurnOnly)
+        .await
+        .expect("interrupt");
+
+    gate.add_permits(1);
+    let stream = tokio::time::timeout(Duration::from_secs(10), sending)
+        .await
+        .expect("send_turn answers")
+        .expect("the task did not panic")
+        .expect("send_turn returns the reserved stream");
+    let events = collect(stream).await;
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Interrupted,
+                ..
+            }
+        ),
+        "{events:?}"
+    );
+    assert!(
+        staging.requests("session/prompt").is_empty(),
+        "a turn interrupted before dispatch sends no `session/prompt`: {:?}",
+        staging.requests("session/prompt")
+    );
+    assert!(
+        staging.requests("session/cancel").is_empty(),
+        "no `session/cancel` may precede a prompt that was never sent"
+    );
+
+    hooks.blocking.store(false, Ordering::SeqCst);
+    let next = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.send_turn(TurnInput::text("again")),
+    )
+    .await
+    .expect("send_turn answers");
+    let events = collect(next.expect("the next turn is admitted after the interrupt")).await;
+    assert!(
+        matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                is_error: false,
+                error: None,
+                ..
+            }
+        ),
+        "the newly admitted turn must really complete: {events:?}"
+    );
+    let _ = session.close().await;
+}
+
+/// HOOKS-PARITE: ACP's `send_ordered` returns once the prompt is WRITTEN, so this test
+/// does NOT claim an abandoned write (that would need stdin backpressure). It proves
+/// what it can: while the prompt's answer is outstanding the slot is held (no second
+/// prompt, no replay), and after the answer a REAL second turn starts without
+/// `START-CTX`.
+#[tokio::test]
+async fn an_outstanding_answer_holds_the_slot_and_the_next_turn_starts_clean() {
+    let staging = Staging::new();
+    for piece in ["prelude.jsonl", "handshake.jsonl", "turn1_start.jsonl"] {
+        let _ = std::fs::copy(sessions_dir().join(piece), staging.cwd.path().join(piece));
+    }
+    let gate = staging.cwd.path().join("reply-now");
+    let custom = staging.cwd.path().join("deferred_two_turns.jsonl");
+    std::fs::write(
+        &custom,
+        [
+            r#"{"op":"include","file":"prelude.jsonl"}"#.to_owned(),
+            r#"{"op":"include","file":"turn1_start.jsonl"}"#.to_owned(),
+            // The sentinel is a signal, not a delay: the test releases the answer when it
+            // has proved what it wanted.
+            r#"{"op":"wait_file","env":"FAKE_ACP_GATE"}"#.to_owned(),
+            r#"{"op":"reply","to":"p1","result":{"stopReason":"end_turn"}}"#.to_owned(),
+            r#"{"op":"expect","method":"session/prompt","reply":{"stopReason":"end_turn"}}"#
+                .to_owned(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .expect("the transcript is written");
+    let hooks = Arc::new(LifecycleHooks {
+        session_context: Some("START-CTX".into()),
+        ..LifecycleHooks::default()
+    });
+    let mut spec = staging.spec("plain");
+    spec.env.set.insert(
+        "FAKE_ACP_TRANSCRIPT".to_owned(),
+        custom.display().to_string(),
+    );
+    spec.env
+        .set
+        .insert("FAKE_ACP_GATE".to_owned(), gate.display().to_string());
+    spec.hooks = Some(hooks.clone());
+    let session = staging
+        .learned_provider()
+        .await
+        .open(spec)
+        .await
+        .expect("the session opens");
+
+    let stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.send_turn(TurnInput::text("go")),
+    )
+    .await
+    .expect("send_turn answers")
+    .expect("the first prompt is written");
+    // The fake records when it READS the request, and a successful `write` does not prove
+    // it has read: wait for the record (a real synchronization) BEFORE observing the slot,
+    // so the refusal below is about a prompt the agent really holds.
+    let mut prompts = staging.requests("session/prompt");
+    for _ in 0..400 {
+        if !prompts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        prompts = staging.requests("session/prompt");
+    }
+    assert_eq!(prompts.len(), 1, "the first prompt reached the agent");
+
+    let early = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("too early")),
+    )
+    .await
+    .expect("send_turn answers");
+    assert!(
+        matches!(early, Err(ProviderError::TurnInProgress)),
+        "an outstanding answer holds the slot"
+    );
+    assert_eq!(
+        staging.requests("session/prompt").len(),
+        1,
+        "no second prompt while the first answer is outstanding"
+    );
+
+    std::fs::write(&gate, b"go").expect("the gate is written");
+    let events = collect(stream).await;
+    assert!(
+        matches!(done(&events), AgentEvent::Done { .. }),
+        "{events:?}"
+    );
+
+    let second = send_bounded(&*session, TurnInput::text("again")).await;
+    match done(&second) {
+        AgentEvent::Done {
+            stop_reason,
+            is_error,
+            error,
+            ..
+        } => {
+            // A real completed turn, never an error or a timeout dressed as a `done`.
+            assert_eq!(*stop_reason, StopReason::Completed);
+            assert!(!is_error);
+            assert!(error.is_none(), "{error:?}");
+        },
+        other => panic!("expected a completed `done`, got {other:?}"),
+    }
+    let prompts = staging.requests("session/prompt");
+    assert_eq!(prompts.len(), 2, "one prompt per admission: {prompts:?}");
+    let texts = text_blocks(&prompts[1]["params"]["prompt"]);
+    assert!(
+        !texts.contains(&"START-CTX"),
+        "the context is not replayed: {texts:?}"
+    );
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn a_cancel_never_precedes_the_prompt_it_cancels() {
+    let staging = Staging::new();
+    let session = staging
+        .learned_provider()
+        .await
+        .open(staging.spec("interruption_en_flux"))
+        .await
+        .expect("the session opens");
+    let sending = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { session.send_turn(TurnInput::text("go")).await })
+    };
+    for _ in 0..400 {
+        if !staging.requests("session/prompt").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    session
+        .interrupt(InterruptScope::TurnOnly)
+        .await
+        .expect("interrupt");
+    let sent = tokio::time::timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("the send answers")
+        .expect("the task did not panic");
+    assert!(sent.is_ok(), "the prompt is written once the turn is real");
+
+    let mut order: Vec<String> = Vec::new();
+    for _ in 0..400 {
+        order = staging
+            .recorded()
+            .into_iter()
+            .filter(|entry| entry["kind"] == "in")
+            .filter_map(|entry| entry["method"].as_str().map(str::to_owned))
+            .collect();
+        if order.iter().any(|method| method == "session/cancel") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let prompt = order.iter().position(|method| method == "session/prompt");
+    let cancel = order.iter().position(|method| method == "session/cancel");
+    assert!(prompt.is_some(), "the prompt was written: {order:?}");
+    assert!(cancel.is_some(), "the cancel was sent: {order:?}");
+    assert!(prompt < cancel, "cancel before the prompt: {order:?}");
+    let _ = session.close().await;
 }

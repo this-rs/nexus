@@ -41,7 +41,7 @@ Règle transversale (contrainte `d79436cc`) : **une capacité absente rend `Prov
 ## 2. Traits
 
 ```rust
-pub const CONTRACT_VERSION: u32 = 6;
+pub const CONTRACT_VERSION: u32 = 12;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 
@@ -104,7 +104,7 @@ Types d'accompagnement :
 | `ModelInfo` | `{ id, display_name: Option<String>, context_window: Option<ContextWindow>, supports_tools: Option<bool>, supports_images: Option<bool>, supports_thinking: Option<bool>, is_default: bool, pricing: Option<ModelPrice> }` |
 | `ModelPrice` | `{ input_per_mtok, output_per_mtok, cache_read_per_mtok: Option, cache_write_per_mtok: Option }` en USD par million de tokens |
 | `TurnInput` | `{ blocks: Vec<InputBlock> }` ; `TurnInput::text(s)` |
-| `InputBlock` | `text { text } \| image { media_type, data_base64 }` — refusées par `Unsupported { capability: "images" }` quand le modèle n'a pas la vision (`Capabilities.images == false` ; pour le natif, le modèle ACTIF, voir la règle `images` du §5) |
+| `InputBlock` | `text { text } \| image { media_type, data_base64 }` — refusées par `Unsupported { capability: "images" }` quand l'image n'est pas activée (`Capabilities.images == false` ; `images_source` distingue refus déclaré et absence de preuve ; pour le natif et Codex, vérifier le modèle ACTIF, §5) |
 | `PermissionDecision` | `allow { scope: once \| session \| always, updated_input: Option<Value> } \| deny { message: Option<String>, interrupt: bool }` — si `updated_input` est `None`, **l'adaptateur rejoue l'entrée d'origine** (le backend n'a plus à la conserver) |
 | `QuestionAnswer` | `{ answers: Vec<{ question: String, selected: Vec<String>, free_text: Option<String> }> } \| cancelled` |
 | `InterruptScope` | `turn_and_tools \| turn_only` |
@@ -139,6 +139,14 @@ pub struct SessionSpec {
   `<redacted:N>` et elles ne voyagent jamais sur argv (§11).
 - `EnvSpec.inherit` : noms **ajoutés** à la liste blanche de base (§11) ; `EnvSpec.set` : variables
   posées explicitement (p. ex. `PATH` enrichi). Une liste blanche seule ne suffit pas (C10).
+- `cwd` / `extra_dirs` : **chemins effectifs** (HOST-ROOTS). Un adaptateur qui construit une
+  description de bac à sable (Codex : `thread/start.cwd`, `turn/start.sandboxPolicy.writableRoots`)
+  résout les racines avant de l'écrire (`agent::roots`) : un alias ne décrit aucun chemin que les
+  outils touchent réellement, donc le répertoire autorisé paraissait non inscriptible (mesuré le
+  04/12/2026, audit `401bf564`, la racine du projet de cette installation est un lien symbolique).
+  Un `cwd` qui ne se résout pas REFUSE l'ouverture nommément ; un `extra_dirs` qui ne se résout pas
+  est écarté et ANNONCÉ (`provider_notice` `roots_resolved`), donc jamais accordé le jour où sa
+  cible apparaît. Résoudre n'élargit pas le périmètre : le chemin effectif nomme le même inode.
 - `SessionHooks` (A7), trait neutre :
   ```rust
   #[async_trait]
@@ -239,11 +247,20 @@ pub struct SessionSpec {
   Une notice `system_message` est `provider_notice { kind: "hook_system_message", data: { provider, hook,
   message } }` (le CLI l'affiche « <Event> says: <message> » à l'utilisateur, jamais au modèle). Un hook
   sans réponse dans le délai est ignoré comme les autres (`hook_timeout`) : rien n'est bloqué.
-  `Capabilities.hooks` dit si le provider les appelle (`in_protocol`), sait seulement lancer une
-  commande (`command` — pas d'exécutable relais en v1) ou ne sait pas (`none`). Dans les deux
-  derniers cas `open()` **ignore** `spec.hooks` et le backend applique son repli (injection par tour,
-  observation de `ToolResult`) : c'est le seul cas où un champ de `SessionSpec` est ignoré, et il est
-  signalé par un `ProviderNotice { kind: "hooks_not_supported" }` en tête de `out_of_band()`.
+  `Capabilities.hooks` dit si le provider appelle les hooks **de la boucle outil/compaction**
+  (`in_protocol`), sait seulement lancer une commande (`command` — pas d'exécutable relais en v1) ou
+  ne sait pas (`none`). Dans les deux derniers cas `open()` **ignore** ces trois points et le backend
+  applique son repli (injection par tour, observation de `ToolResult`), signalé par un
+  `ProviderNotice { kind: "hooks_not_supported" }` en tête de `out_of_band()`.
+  Les points de **cycle de vie** servis hors boucle (les frontières que l'adaptateur compose
+  lui-même : `session_start` avant le premier tour, `user_prompt_submit` avant la requête,
+  `notification` quand un outil attend une personne) sont déclarés par
+  `Capabilities.hook_points` (additif ; absent ⇒ dérivé de `hooks`, `InProtocol` → tous). La notice
+  dit alors l'état **point par point** : `data.honored` liste les points servis, `data.points` donne
+  pour chacun des autres la limite du protocole (`HookPointLimit` : `announcement_only`,
+  `no_mid_turn_injection`, `no_instruction_channel`, `not_carried`). Quelle que soit la case, **une
+  annonce émise une fois l'appel démarré ne contrôle pas l'appel**. Matrice et preuves :
+  `docs/hooks-parity.md`.
 - Extensions reconnues en v1 : `claude_code` = `{ cli_path, setting_sources, betas, fallback_model,
   permission_prompt_tool, append_system_prompt_preset, extra_args }` ; `codex` =
   `{ codex_home, sandbox }` ; `acp` = `{ command, args }` (normalement portés par l'instance).
@@ -329,7 +346,8 @@ puis affectation des champs.
 | `sandbox` | `none \| workspace \| full` | `none` : information pour l'utilisateur (ce qui isole les outils), **pas une barrière** : `trust` s'ouvre sur tout provider (décision du 2026-10-07, remplace A35) |
 | `secret_isolation` | `bool` | `false` : le registre refuse l'instance pour un projet soumis au consentement (porte A32) ; jamais ouvert « quand même » |
 | `per_session_mcp` | `bool` | `open()` avec `mcp_servers` non vide → `Unsupported { capability: "per_session_mcp" }` |
-| `hooks` | `in_protocol \| command \| none` | `spec.hooks` ignoré + `provider_notice { kind: "hooks_not_supported" }` ; repli backend (A7) |
+| `hooks` | `in_protocol \| command \| none` | Boucle outil/compaction : `none` ⇒ ces trois points de `spec.hooks` sont ignorés + `provider_notice { kind: "hooks_not_supported" }` nommant, point par point, la limite du protocole (`data.points`) et les points servis (`data.honored`) ; repli backend (A7). Les points de cycle de vie servis hors boucle sont dans `hook_points` (cf. `docs/hooks-parity.md`) |
+| `hook_points` | `{session_start, user_prompt_submit, before_stop, before_subagent_stop, notification}` (optionnel, v12) | Absent : chaque point suit `hooks` (`in_protocol` → tous). Présent : seuls les points vrais sont servis ; les autres sont nommés dans la notice `hooks_not_supported`. Un point servi par la capacité et absent de `honored`, ou l'inverse, fait échouer la conformité |
 | `subagents` | `nested \| separate_thread \| none` | `none` : repli par session enfant PO (A18) ; `separate_thread` : les événements de l'enfant portent `parent` = identifiant du fil enfant |
 | `compaction_signal` | `bool` | Aucun `compaction` émis ; le backend ne promet pas de bandeau ; `before_compaction` jamais appelé |
 | `compaction_manual` | `bool` | `compact` → `Unsupported { capability: "compaction_manual" }` (le CLI compacte seul : Claude Code reçoit `/compact` comme un prompt) ; le backend n'offre pas de compaction manuelle. Présent : `compact(instructions)` résume l'historique hors seuil (voir ci-dessous) |
@@ -339,8 +357,9 @@ puis affectation des champs.
 | `tools` | `bool` | `open()` avec `mcp_servers` non vide ou préflight d'outil → `ModelNoTools` |
 | `context_window` | `Option<{ value: u64, source: reported \| catalog \| configured \| probed \| assumed }>` | `None` : budget en tokens impossible → run budgété refusé (A21) ; jamais de 200000 implicite |
 | `set_model_live` | `bool` | `set_model` → `Unsupported { capability: "set_model_live" }` ; une directive `before_turn` → `provider_notice { model_directive_ignored }` ; modèle verrouillé dans l'UI. Présent : le modèle ACTIF (après `set_model` ou directive) gouverne la fenêtre de compaction et la base de coût du tour ; `capabilities()` reste l'instantané d'ouverture (A4) |
-| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex : hooks `command`, `before_turn` jamais appelé ; ACP : hooks `none`). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
+| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex et ACP : `hooks = none`, `before_turn` jamais appelé — l'effort de Codex se règle au lancement du tour). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
 | `native_question` | `bool` | Aucun `question` natif ; le backend synthétise `ask_user_question` et répond par un tour utilisateur (A45) ; `answer_question` → `Unsupported` |
+| `images_source` | `unknown \| adapter \| catalog \| reported \| configured \| probed` | v11 : provenance du booléen `images`, défaut `unknown` pour les anciens instantanés ; inconnu ne constitue pas un refus du modèle ; déclaration catalogue/handshake ne constitue pas une mesure visuelle |
 | `tool_cancel` | `bool` | `cancel_tools` → `Unsupported { capability: "tool_cancel" }` ; seul `interrupt` reste |
 | `background_tasks` | `bool` | Aucun `background_tasks` / `task_update` ; `cancel_tools(task)` → `Unsupported` |
 | `resume` | `bool` | `resume()` → `Unsupported { capability: "resume" }` ; `resume_token()` rend `None` |
@@ -361,12 +380,19 @@ Valeurs de référence (v1, à confirmer par la conformité de chaque adaptateur
 | compaction_manual | non (le CLI compacte seul) | oui | non | non |
 | compaction_model | non (le CLI résume avec le modèle de la session : directive → `compaction_model_ignored`) | oui (même endpoint, ce résumé seulement) | non (hook jamais appelé : hooks `command`) | non (hooks `none`) |
 | thinking | oui | selon modèle | oui | oui |
-| images | oui (A12 révisée : blocs de contenu dans l'ordre de l'utilisateur, local et SSH) | selon modèle (v5 : catalogue, sonde d'un pixel en option, déclaration d'instance) | non | non |
+| images | oui (A12 révisée : blocs de contenu dans l'ordre de l'utilisateur, local et SSH ; source adapter) | selon modèle (v5 : catalogue, sonde d'un pixel en option, déclaration d'instance) | selon model/list.inputModalities (v11 ; source catalog) | selon promptCapabilities.image de cette connexion (v11 ; source reported) |
 
-Règle `images` par moteur (A12, révisée en v5, puis pour Claude Code) : `images` est `false` pour Codex et ACP, quoi que le
-moteur annonce (`promptCapabilities.image` d'ACP, entrée image de Codex). Un bloc `image` dans `send_turn` rend
-`Unsupported { capability: "images" }` ; une capacité réelle d'un moteur ne bascule `images` à `true` qu'avec une
-décision de contrat et un scénario `message_images` joué (et non replié). **Décision v5 (natif)** : `images` est la
+Règle `images` par moteur (A12, révisée en v5, puis pour Claude Code et en v11 pour Codex/ACP) :
+le refus systématique historique de Codex/ACP est remplacé par le transport négocié. Codex garde les
+`inputModalities` de toutes les pages de `model/list` (faits cachés inclus, visibilité du sélecteur séparée,
+budget global borné) et n'active une image que pour le modèle actif explicitement déclaré
+compatible ; contrôle et paramètres du tour viennent du même état verrouillé pour ne pas envoyer
+une image sur un autre modèle après une bascule concurrente. Un catalogue absent, illisible ou
+expirant laisse `false` + `images_source: unknown`.
+ACP fige le `promptCapabilities.image` de SON handshake (`reported`), jamais celui d'une ouverture concurrente.
+`tests/image_wire_parity.rs` prouve les blocs réellement reçus par les faux serveurs, et
+`tests/codex_real_schema.rs` les compare aux schémas de vrais app-server : ce n'est PAS une mesure de vision
+sur modèle réel, qui reste un critère séparé. **Décision v5 (natif)** : `images` est la
 vision du MODÈLE, jamais un « non » du harnais. `true` seulement si elle est établie, dans cet ordre : le catalogue
 `/models` la dit (`ModelInfo.supports_images` : `architecture.modality` « text+image->text » et
 `architecture.input_modalities` d'OpenRouter, listes `input_modalities` / `modalities`, liste `capabilities`
@@ -704,7 +730,9 @@ transcriptions écrites depuis les pages publiques d'`agentclientprotocol.com`
   est synchrone et lit ce qui a été appris, `false` tant que rien ne l'a été (écart à la table, qui disait « selon
   `loadSession` »). Sans `loadSession` : `resume()` → `Unsupported { resume }`. L'historique que l'agent rejoue à
   `session/load` est écarté (`provider_notice { history_replayed }`).
-- **`images` = `false`** (A12) quoi que dise `promptCapabilities.image`. **`thinking`** = `AcpConfig::thinking` ou un
+- **`images`** suit `promptCapabilities.image` du handshake de cette session (v11, source `reported`) ;
+  les blocs sortants sont `image{mimeType,data}` (base64 sans préfixe data URI).
+  La validation MIME/base64/5 MiB se fait avant tout envoi. **`thinking`** = `AcpConfig::thinking` ou un
   `agent_thought_chunk` déjà vu par ce provider (ACP n'a aucun indicateur de capacité pour cela) ; un chunk de
   réflexion non déclaré est écarté avec `provider_notice { thinking_not_declared }`.
 - **`permission_scopes` = `once`, `always`** ; chaque `permission_ask` n'offre que les portées pour lesquelles l'agent
@@ -1392,6 +1420,33 @@ portées qu'elle sait ne pas pouvoir honorer.
 jeton, `add_dirs` ← `extra_dirs`, `env` ← `EnvSpec.set`, `cli_path` ← extension, hooks
 `PreToolUse` / `PostToolUse` / `PreCompact` / `UserPromptSubmit` / `Stop` / `SubagentStop` / `Notification` (matcher `None`) ← `SessionHooks` quand présent (`before_compaction` → `systemMessage`, cf. §14.1 ; v7 : pas de `SessionStart`, que le CLI n'envoie pas aux callbacks SDK).
 
+### Santé locale d’instance Claude Code (opt-in)
+
+`ClaudeCodeConfig.health_context: Option<LaunchContext>` fournit les coordonnées
+non secrètes PATH/cwd d’une **sonde d’instance locale**, pas celles de toutes les
+futures sessions. `None` conserve la sonde historique. `Some` réutilise
+`get_cli_version_in` et `LocalCliContext::for_health` : le cwd explicite doit être
+absolu et exister comme répertoire au préflight. Un contexte incomplet ou invalide
+rend la santé `Unavailable` avec une erreur `Protocol` issue de `ConfigError`
+(`health_context_cwd_not_absolute` / `health_context_cwd_not_directory` pour ces
+refus), avant tout processus et sans repli de cwd. Un nom de CLI configuré mais
+absent reste `CliNotFound` avec ce nom, sans essayer le CLI par défaut.
+
+Ce contexte ne remplace ni `SessionSpec.cwd` ni son PATH ; `build_options` garde
+les coordonnées propres à la session. La sonde ne reçoit pas `options.env` en
+bloc ni les identifiants MCP, ne télécharge rien et ne connecte aucun compte.
+Les branches factory personnalisée et instance distante gardent leur portée et
+leur priorité. Le contrôle de répertoire ne canonicalise pas le cwd et ne donne
+aucune garantie TOCTOU après sa vérification.
+
+Preuve locale Unix sur la source `5d0e5c26` :
+`claude-code-sdk-rs/tests/claude_health_context.rs` (8 tests avec faux CLI, sans compte), plus
+`health_context_is_opt_in_and_does_not_replace_session_coordinates` (unitaire).
+Le mutant du seul acheminement PATH donne un échec causal nommé puis un succès
+après restauration ; celui des deux gardes cwd donne trois échecs causaux nommés
+(absent, fichier, relatif) puis les huit tests réussissent après restauration.
+Ces preuves ne mesurent ni Windows, ni SSH, ni le raccordement du backend.
+
 ## 16. Versionnement et features cargo (A12, A14)
 
 - Historique : v1 (e15cd6e, 81ad207) ; **v2** = v1 + champ optionnel `done.error` (ajout compatible :
@@ -1425,7 +1480,22 @@ jeton, `add_dirs` ← `extra_dirs`, `env` ← `EnvSpec.set`, `cli_path` ← exte
   Claude Code / Codex / ACP non), la méthode à défaut `ModelEndpoint::applies_reasoning_effort() -> bool`
   (`false`), le champ `CompletionRequest::reasoning_effort` et le quirk `EndpointQuirks::no_reasoning_effort`
   (préréglage `deepseek`), scénario `directive_modele` étendu à ce champ (21 champs), notice
-  `reasoning_effort_ignored` ; l'instantané v10 ne diffère de v9 que par la version et ce champ. Le fichier
+  `reasoning_effort_ignored` ; l'instantané v10 ne diffère de v9 que par la version et ce champ.
+  **v11** = v10 + `Capabilities::images_source` (défaut compatible `unknown`) et
+  `ModelInfo::input_modalities` optionnel : Codex conserve `model/list.inputModalities`,
+  ACP honore `promptCapabilities.image` de la connexion. Les images du contrat (base64)
+  deviennent `image.url` data URI dans Codex, `image{mimeType,data}` dans ACP, dans l'ordre
+  des blocs ; même validation conservatrice MIME/base64/5 MiB que l'entrée CLI SDK.
+  Les tests fake et schémas prouvent le transport, PAS la vision d'un vrai modèle.
+  Un changement de modèle Codex vérifie de nouveau la déclaration avant toute image.
+  **v12** = v11 + `Capabilities::hook_points` optionnel : cinq points de cycle de vie
+  (`session_start`, `user_prompt_submit`, `before_stop`, `before_subagent_stop`, `notification`).
+  Les trois points de boucle restent gouvernés par `hooks` ; en l'absence du nouveau champ,
+  tous les points gardent le sens historique de `hooks`. Le golden v12 contient une capacité
+  partielle où le champ est présent, en plus des exemples historiques où il est omis : son
+  omission dans tous les exemples ne doit pas laisser sa forme interne sans garde de contrat.
+  v11 reste conservé, déjà publié et épinglé par le backend ; le lot hooks ne le réécrit pas.
+  Le fichier
   `tests/snapshots/agent_contract_v2.json` est conservé : le backend et le frontend, tant qu'ils sont en
   v2, le copient comme fixture.
   L'instantané v2 porte aussi `provider_instance_config` (natif avec préréglage, prix et extension ; ACP ; Claude Code) : une entrée d'instantané ajoutée pour une

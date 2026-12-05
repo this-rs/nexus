@@ -26,7 +26,9 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{ModelInfo, ProviderError, ProviderHealth, ReasoningEffort, Usage};
+use crate::agent::{
+    ImageSupportSource, ModelInfo, ProviderError, ProviderHealth, ReasoningEffort, Usage,
+};
 
 #[cfg(feature = "provider-native")]
 pub mod anthropic;
@@ -405,6 +407,12 @@ pub struct EndpointProbe {
     /// nothing said (the harness then claims nothing: `images: false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
+    /// Where `images` comes from (v11): `Probed` only for the one-pixel vision
+    /// probe, `Catalog` for the catalogue, `Configured` for the instance
+    /// declaration, `Adapter` for the harness's own knowledge, `Unknown` when
+    /// nothing said. Never a negative model verdict by silence.
+    #[serde(default)]
+    pub images_source: ImageSupportSource,
     /// When the probe ran, milliseconds since the Unix epoch.
     pub checked_at_ms: u64,
 }
@@ -428,10 +436,19 @@ pub trait ModelEndpoint: Send + Sync {
     /// Tool-call probe (A30): cached per (instance, model).
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError>;
 
-    /// Whether `model` takes images, when something says so (see
-    /// [`EndpointProbe::images`]). Asked on its own for a model whose tool probe
-    /// failed: a model without tools may still have vision. `None` by default.
-    async fn probe_images(&self, _model: &str) -> Option<bool> {
+    /// Whether `model` takes images and the evidence behind it (see
+    /// [`EndpointProbe::images`] and [`EndpointProbe::images_source`]). Asked on
+    /// its own for a model whose tool probe failed: a model without tools may
+    /// still have vision. `None` by default.
+    async fn probe_images(&self, _model: &str) -> Option<(bool, ImageSupportSource)> {
+        None
+    }
+
+    /// The vision the instance DECLARES for every model, synchronously (v11):
+    /// what `Capabilities.images_source == Configured` reads when neither the
+    /// catalogue nor a probe said anything. A declaration is never a
+    /// measurement. `None` by default.
+    fn declared_vision(&self) -> Option<bool> {
         None
     }
 

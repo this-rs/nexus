@@ -2597,16 +2597,18 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn new_marks_the_sdk_entrypoint_and_carries_the_hooks_over() {
-        // An explicit `cli_path` is taken on trust by `SubprocessTransport::new`,
-        // so this needs no binary on disk and no network.
+        // An explicit absolute path is resolved without executing it. Bare names
+        // now require launch-PATH lookup, which is covered by claude_path_boundary.
+        let cli_directory = tempfile::tempdir().unwrap();
         let callback = Arc::new(TestHookCallback::new()) as Arc<dyn HookCallback>;
         let hooks = make_hooks_with_callback("PreToolUse", callback);
         let options = ClaudeCodeOptions::builder()
-            .cli_path(std::path::PathBuf::from("definitely-not-a-real-cli"))
+            .cli_path(cli_directory.path().join("definitely-not-a-real-cli"))
             .hooks(hooks)
             .build();
 
-        let client = InteractiveClient::new(options).expect("an explicit cli_path is not probed");
+        let client =
+            InteractiveClient::new(options).expect("an explicit absolute path is not executed");
 
         assert_eq!(
             std::env::var("CLAUDE_CODE_ENTRYPOINT").as_deref(),

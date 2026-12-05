@@ -144,9 +144,45 @@ pub(crate) async fn get_cli_version_with_policy(
     cli_path: &std::path::Path,
     policy: &super::spawn::EnvPolicy,
 ) -> Option<SemVer> {
+    read_cli_version(super::spawn::isolated_command(cli_path, policy)).await
+}
+
+/// A local INSTANCE health probe, not a promise about every future session cwd.
+/// Reuse the session resolver and preflight with only the explicitly captured
+/// PATH/cwd. No session environment, MCP credentials, download or login is used.
+pub(crate) async fn get_cli_version_in(
+    cli_path: Option<&Path>,
+    policy: &super::spawn::EnvPolicy,
+    context: &super::spawn::LaunchContext,
+) -> Result<Option<SemVer>> {
+    let local = LocalCliContext::for_health(context)?;
+    let options = ClaudeCodeOptions {
+        cli_path: cli_path.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let path = match (cli_path, resolve_cli_path_in(&options, Some(&local))) {
+        (Some(path), Err(SdkError::ConfigError(_))) => {
+            return Err(SdkError::CliNotFound {
+                searched_paths: path.display().to_string(),
+            });
+        },
+        (_, result) => result?,
+    };
+    if !path.is_file() {
+        return Err(SdkError::CliNotFound {
+            searched_paths: path.display().to_string(),
+        });
+    }
+    Ok(read_cli_version(local.command(&path, policy)).await)
+}
+
+/// A session preflight gets ONLY its frozen PATH/cwd, not `options.env`: that map
+/// can contain MCP credentials. In particular an `env node` shim must find the same
+/// interpreter during `--version` and the real launch.
+async fn read_cli_version(mut command: Command) -> Option<SemVer> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        super::spawn::isolated_command(cli_path, policy)
+        command
             .arg("--version")
             .stderr(std::process::Stdio::null())
             .output(),
@@ -381,7 +417,35 @@ pub(crate) fn build_cli_command(
     prompt_files: &PromptFiles,
     remote: Option<&super::remote::RemoteLaunch>,
 ) -> Command {
-    let local = local_cli_command(cli_path, options, mode, mcp_config_file, prompt_files);
+    let context = LocalCliContext::for_options(options);
+    build_cli_command_in(
+        cli_path,
+        options,
+        mode,
+        mcp_config_file,
+        prompt_files,
+        remote,
+        context.as_ref(),
+    )
+}
+
+fn build_cli_command_in(
+    cli_path: &Path,
+    options: &ClaudeCodeOptions,
+    mode: CommandMode<'_>,
+    mcp_config_file: Option<&Path>,
+    prompt_files: &PromptFiles,
+    remote: Option<&super::remote::RemoteLaunch>,
+    context: Option<&LocalCliContext>,
+) -> Command {
+    let local = local_cli_command(
+        cli_path,
+        options,
+        mode,
+        mcp_config_file,
+        prompt_files,
+        context,
+    );
     match (&options.remote, remote) {
         (None, _) => local,
         (Some(host), Some(launch)) => super::remote::wrap_ssh(local.as_std(), host, launch),
@@ -397,11 +461,22 @@ fn local_cli_command(
     mode: CommandMode<'_>,
     mcp_config_file: Option<&Path>,
     prompt_files: &PromptFiles,
+    launch_context: Option<&LocalCliContext>,
 ) -> Command {
     // The single launcher: with an allowlist policy the child starts from an
     // EMPTY environment. This must stay the first thing done to the command —
-    // `env_clear` also drops every variable set before it.
-    let mut cmd = super::spawn::isolated_command(cli_path, &options.env_policy);
+    // `env_clear` also drops every variable set before it. A bare `cli_path` (`claude`)
+    // is resolved against the `PATH` `options.env` sets (the operator's `process_path`),
+    // not the server's inherited one, so the CLI that runs is the one the session's
+    // environment selects — resolved BEFORE the loop below applies `options.env`.
+    let mut context = super::spawn::LaunchContext::from_env(options.env.iter());
+    if let Some(cwd) = &options.cwd {
+        context = context.with_cwd(cwd.clone());
+    }
+    let mut cmd = match launch_context {
+        Some(launch) => launch.command(cli_path, &options.env_policy),
+        None => super::spawn::isolated_command_in(cli_path, &options.env_policy, &context),
+    };
 
     // Always use output-format stream-json and verbose (like Python SDK)
     cmd.arg("--output-format").arg("stream-json");
@@ -532,7 +607,9 @@ fn local_cli_command(
     }
 
     // Working directory
-    if let Some(ref cwd) = options.cwd {
+    if let Some(ref cwd) = options.cwd
+        && launch_context.is_none()
+    {
         cmd.current_dir(cwd);
     }
 
@@ -713,12 +790,125 @@ fn message_stream(
     )
 }
 
+/// Only the non-secret launch coordinates, captured once for both the version
+/// preflight and the process. Do not retain or copy the rest of `options.env` here.
+struct LocalCliContext {
+    lookup: super::spawn::LaunchContext,
+    cwd: PathBuf,
+    explicit_path_env: bool,
+}
+
+impl LocalCliContext {
+    fn for_health(context: &super::spawn::LaunchContext) -> Result<Self> {
+        // An explicitly configured instance probe needs an explicit scope. Do
+        // not adopt a later process cwd when the supplied context has none.
+        let cwd = context.cwd().map(Path::to_path_buf).ok_or_else(|| {
+            SdkError::ConfigError("Claude instance health_context requires an explicit cwd".into())
+        })?;
+        if !cwd.is_absolute() {
+            return Err(SdkError::ConfigError(
+                "health_context_cwd_not_absolute".into(),
+            ));
+        }
+        if !cwd.is_dir() {
+            return Err(SdkError::ConfigError(
+                "health_context_cwd_not_directory".into(),
+            ));
+        }
+        // This is a preflight check, not a TOCTOU guarantee: filesystem changes
+        // after it remain possible. Do not canonicalize or adopt another cwd.
+        Ok(Self {
+            lookup: context.clone().with_cwd(&cwd),
+            cwd,
+            // Even a captured NO-PATH is explicit: never inherit a later host PATH.
+            explicit_path_env: true,
+        })
+    }
+
+    fn for_options(options: &ClaudeCodeOptions) -> Option<Self> {
+        if options.remote.is_some() {
+            return None;
+        }
+        let cwd = options.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
+        let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+        Some(Self {
+            lookup: super::spawn::LaunchContext::from_env(options.env.iter()).with_cwd(&cwd),
+            cwd,
+            explicit_path_env: options.env.keys().any(|name| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case("PATH")
+                } else {
+                    name == "PATH"
+                }
+            }),
+        })
+    }
+
+    fn command(&self, cli_path: &Path, policy: &super::spawn::EnvPolicy) -> Command {
+        let mut command = super::spawn::isolated_command_in(cli_path, policy, &self.lookup);
+        // An explicit session PATH replaces the launcher's augmented allowlist PATH,
+        // just as the real launch's options.env loop does. InheritAll also needs the
+        // captured PATH installed: otherwise an env-based shim could use a later host PATH.
+        if self.explicit_path_env || !policy.is_isolated() {
+            match self.lookup.path() {
+                Some(path) => {
+                    command.env("PATH", path);
+                },
+                None => {
+                    command.env_remove("PATH");
+                },
+            }
+        }
+        command.current_dir(&self.cwd);
+        command
+    }
+
+    fn find_name(&self, name: &Path) -> Option<PathBuf> {
+        // `which_in` only rebases the PROGRAM against cwd, not relative PATH
+        // entries. Search absolute candidates in PATH order, retaining which's
+        // executable/PATHEXT checks. Do not join the absolute directories back
+        // into a PATH: a valid Unix cwd may itself contain the ':' separator.
+        let path = self.lookup.path()?;
+        for directory in std::env::split_paths(path) {
+            let directory = if directory.is_absolute() {
+                directory
+            } else {
+                self.cwd.join(directory)
+            };
+            let candidate = directory.join(name);
+            if let Ok(found) = which::which_in(candidate, None::<&std::ffi::OsStr>, &self.cwd) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn explicit_cli(&self, path: &Path) -> Result<PathBuf> {
+        if path.is_absolute() {
+            return Ok(path.to_owned());
+        }
+        if path.file_name() != Some(path.as_os_str()) {
+            return Ok(std::path::absolute(self.cwd.join(path))?);
+        }
+        self.find_name(path).ok_or_else(|| {
+            SdkError::ConfigError(format!(
+                "Configured Claude CLI {:?} was not found on the launch PATH; refusing another CLI",
+                path
+            ))
+        })
+    }
+}
+
 /// Subprocess-based transport for Claude CLI
 pub struct SubprocessTransport {
     /// Configuration options
     options: ClaudeCodeOptions,
     /// CLI binary path
     cli_path: PathBuf,
+    /// Frozen local PATH/cwd; remote launches keep their existing remote semantics.
+    launch_context: Option<LocalCliContext>,
+    /// `with_cli_path` cannot return Result; refuse at connect before ANY preflight.
+    cli_resolution_error: Option<String>,
     /// Child process
     child: Option<Child>,
     /// Sender for stdin
@@ -759,21 +949,73 @@ pub struct SubprocessTransport {
     remote_launch: Option<super::remote::RemoteLaunch>,
 }
 
+/// The Claude CLI to run for `options`, at the SOURCE of `cli_path` (HOST-TOOLCHAIN).
+///
+/// The historical constructors resolved a `cli_path: None` through `find_claude_cli`, which
+/// searches the SERVER's `PATH` — so a `claude` the operator pointed at through the session
+/// environment (`options.env["PATH"]`, the one the child carries) was ignored: the preflight
+/// and the launch could disagree about the binary. This resolves against that environment
+/// first, then falls back to nexus's own search (PATH, SDK cache, install locations), so a
+/// downloaded CLI is still found. A configured local name has NO fallback: it is
+/// frozen against the launch PATH/cwd before either preflight or open. Remote
+/// commands are still interpreted only on the remote machine.
+pub(crate) fn resolve_cli_path(options: &ClaudeCodeOptions) -> Result<PathBuf> {
+    let context = LocalCliContext::for_options(options);
+    resolve_cli_path_in(options, context.as_ref())
+}
+
+fn resolve_cli_path_in(
+    options: &ClaudeCodeOptions,
+    context: Option<&LocalCliContext>,
+) -> Result<PathBuf> {
+    if let Some(remote) = options.remote.as_ref() {
+        // Nothing local to find: the program runs on the remote machine.
+        return Ok(PathBuf::from(&remote.cli));
+    }
+    if let Some(ref explicit_path) = options.cli_path {
+        debug!("Using explicit CLI path: {:?}", explicit_path);
+        return context
+            .expect("local options have a launch context")
+            .explicit_cli(explicit_path);
+    }
+    // The operator's PATH — the one the child carries — before the machine's own.
+    let context = context.expect("local options have a launch context");
+    if context.lookup.path().is_some() {
+        #[cfg(unix)]
+        let names: &[&str] = &["claude", "claude-code"];
+        #[cfg(windows)]
+        let names: &[&str] = &[
+            "claude",
+            "claude.exe",
+            "claude.cmd",
+            "claude-code",
+            "claude-code.exe",
+        ];
+        // A relative PATH entry is resolved against the LAUNCH cwd (the child runs there), not
+        // the server's process cwd which `which_in` would otherwise use.
+        for &name in names {
+            if let Some(found) = context.find_name(Path::new(name)) {
+                debug!(
+                    "Found Claude CLI on the operator PATH at: {}",
+                    found.display()
+                );
+                return Ok(found);
+            }
+        }
+    }
+    find_claude_cli()
+}
+
 impl SubprocessTransport {
     /// Create a new subprocess transport
     pub fn new(options: ClaudeCodeOptions) -> Result<Self> {
-        let cli_path = if let Some(remote) = options.remote.as_ref() {
-            // Nothing local to find: the program runs on the remote machine.
-            PathBuf::from(&remote.cli)
-        } else if let Some(ref explicit_path) = options.cli_path {
-            debug!("Using explicit CLI path: {:?}", explicit_path);
-            explicit_path.clone()
-        } else {
-            find_claude_cli()?
-        };
+        let launch_context = LocalCliContext::for_options(&options);
+        let cli_path = resolve_cli_path_in(&options, launch_context.as_ref())?;
         Ok(Self {
             options,
             cli_path,
+            launch_context,
+            cli_resolution_error: None,
             child: None,
             stdin_tx: None,
             message_broadcast_rx: None,
@@ -794,26 +1036,21 @@ impl SubprocessTransport {
     /// This version supports auto-downloading the CLI if `auto_download_cli` is enabled
     /// in the options and the CLI is not found.
     pub async fn new_async(options: ClaudeCodeOptions) -> Result<Self> {
-        let cli_path = if let Some(remote) = options.remote.as_ref() {
-            // Nothing local to find: the program runs on the remote machine.
-            PathBuf::from(&remote.cli)
-        } else if let Some(ref explicit_path) = options.cli_path {
-            debug!("Using explicit CLI path: {:?}", explicit_path);
-            explicit_path.clone()
-        } else {
-            match find_claude_cli() {
-                Ok(path) => path,
-                Err(_) if options.auto_download_cli => {
-                    info!("Claude CLI not found, attempting automatic download...");
-                    crate::cli_download::download_cli(None, None).await?
-                },
-                Err(e) => return Err(e),
-            }
+        let launch_context = LocalCliContext::for_options(&options);
+        let cli_path = match resolve_cli_path_in(&options, launch_context.as_ref()) {
+            Ok(path) => path,
+            Err(_) if options.auto_download_cli && options.cli_path.is_none() => {
+                info!("Claude CLI not found, attempting automatic download...");
+                crate::cli_download::download_cli(None, None).await?
+            },
+            Err(e) => return Err(e),
         };
 
         Ok(Self {
             options,
             cli_path,
+            launch_context,
+            cli_resolution_error: None,
             child: None,
             stdin_tx: None,
             message_broadcast_rx: None,
@@ -827,6 +1064,14 @@ impl SubprocessTransport {
             remote_launch: None,
             prompt_files: PromptFiles::default(),
         })
+    }
+
+    /// The CLI path the constructor resolved (HOST-TOOLCHAIN). Test-only: lets a test drive
+    /// the REAL constructor and observe which binary it chose, instead of reproducing the
+    /// resolution with a helper.
+    #[cfg(test)]
+    pub(crate) fn cli_path_for_test(&self) -> &Path {
+        &self.cli_path
     }
 
     /// Subscribe to messages without borrowing self (for lock-free consumption)
@@ -853,11 +1098,27 @@ impl SubprocessTransport {
         self.sdk_control_rx.take()
     }
 
-    /// Create with a specific CLI path
-    pub fn with_cli_path(options: ClaudeCodeOptions, cli_path: impl Into<PathBuf>) -> Self {
+    /// Create with a specific CLI path. A missing configured local name is
+    /// refused by `connect`, before probing or launching any other CLI.
+    pub fn with_cli_path(mut options: ClaudeCodeOptions, cli_path: impl Into<PathBuf>) -> Self {
+        let requested = cli_path.into();
+        let launch_context = LocalCliContext::for_options(&options);
+        let (cli_path, cli_resolution_error) = match launch_context.as_ref() {
+            Some(context) => {
+                options.cli_path = Some(requested.clone());
+                match context.explicit_cli(&requested) {
+                    Ok(path) => (path, None),
+                    Err(SdkError::ConfigError(message)) => (requested, Some(message)),
+                    Err(error) => (requested, Some(error.to_string())),
+                }
+            },
+            None => (requested, None), // remote: preserve the caller's remote command verbatim
+        };
         Self {
             options,
-            cli_path: cli_path.into(),
+            cli_path,
+            launch_context,
+            cli_resolution_error,
             child: None,
             stdin_tx: None,
             message_broadcast_rx: None,
@@ -890,20 +1151,13 @@ impl SubprocessTransport {
     /// through `send_message` like every other mode.
     #[allow(dead_code)]
     pub fn for_print_mode(options: ClaudeCodeOptions, _prompt: String) -> Result<Self> {
-        let cli_path = match options.cli_path {
-            _ if options.remote.is_some() => PathBuf::from(
-                options
-                    .remote
-                    .as_ref()
-                    .map(|r| r.cli.as_str())
-                    .unwrap_or_default(),
-            ),
-            Some(ref explicit_path) => explicit_path.clone(),
-            None => find_claude_cli()?,
-        };
+        let launch_context = LocalCliContext::for_options(&options);
+        let cli_path = resolve_cli_path_in(&options, launch_context.as_ref())?;
         Ok(Self {
             options,
             cli_path,
+            launch_context,
+            cli_resolution_error: None,
             child: None,
             stdin_tx: None,
             message_broadcast_rx: None,
@@ -921,13 +1175,14 @@ impl SubprocessTransport {
 
     /// Build the command with all necessary arguments
     fn build_command(&self) -> Command {
-        let mut cmd = build_cli_command(
+        let mut cmd = build_cli_command_in(
             &self.cli_path,
             &self.options,
             CommandMode::Stream,
             self.mcp_config_file.as_ref().map(|f| f.path()),
             &self.prompt_files,
             self.remote_launch.as_ref(),
+            self.launch_context.as_ref(),
         );
 
         // Set up process pipes
@@ -976,8 +1231,9 @@ impl SubprocessTransport {
             // provider's preflight to ask, over the same pinned channel.
             return Ok(());
         }
+        let context = self.launch_context.as_ref().expect("local launch context");
         if let Some(semver) =
-            get_cli_version_with_policy(&self.cli_path, &self.options.env_policy).await
+            read_cli_version(context.command(&self.cli_path, &self.options.env_policy)).await
         {
             let min_version = SemVer::new(MIN_CLI_VERSION.0, MIN_CLI_VERSION.1, MIN_CLI_VERSION.2);
 
@@ -1322,6 +1578,9 @@ impl Transport for SubprocessTransport {
     async fn connect(&mut self) -> Result<()> {
         if self.state == TransportState::Connected {
             return Ok(());
+        }
+        if let Some(error) = &self.cli_resolution_error {
+            return Err(SdkError::ConfigError(error.clone()));
         }
 
         // Check CLI version before connecting
@@ -1971,6 +2230,105 @@ fn apply_process_user_inner(_cmd: &mut Command, _user: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An explicit `cli_path` wins over the session PATH (no host dependency, no subprocess).
+    #[cfg(unix)]
+    #[test]
+    fn an_explicit_cli_path_wins_over_the_session_path() {
+        let session = tempfile::tempdir().unwrap();
+        let explicit = session.path().join("pinned-claude");
+        std::fs::write(&explicit, b"#!/bin/sh\n").unwrap();
+        let mut options = ClaudeCodeOptions {
+            cli_path: Some(explicit.clone()),
+            ..Default::default()
+        };
+        options.env.insert(
+            "PATH".to_string(),
+            session.path().to_string_lossy().into_owned(),
+        );
+        assert_eq!(resolve_cli_path(&options).unwrap(), explicit);
+    }
+
+    /// The CHILD half of the A/B case, run in an isolated subprocess so the runner's global
+    /// PATH is never mutated. It runs only when the parent set `NEXUS_PATH_AB_B`; the PATH of
+    /// THIS process is the host `A` the parent pinned. It drives the REAL constructor
+    /// (`SubprocessTransport::new`) and observes the chosen binary, then executes it.
+    ///
+    /// (a) with no PATH in the options the host `A` is genuinely selectable; (b) with
+    /// `options.env` naming `B` the session `B` wins over the host `A`. Both helpers are RUN,
+    /// so this is a real launch, not a `Command` inspection.
+    #[cfg(unix)]
+    #[test]
+    fn path_ab_isolated_child() {
+        let Ok(b_dir) = std::env::var("NEXUS_PATH_AB_B") else {
+            return; // not the child: the whole suite runs this test without the sentinel
+        };
+        println!("PATH-AB-CHILD-RAN");
+        // (a) No PATH in the options: the REAL constructor picks the host PATH (A).
+        let host_transport = SubprocessTransport::new(ClaudeCodeOptions::default())
+            .expect("the host PATH has a claude");
+        let host = host_transport.cli_path_for_test().to_path_buf();
+        let out = std::process::Command::new(&host).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("A-marker-551"),
+            "the real constructor must reach the host A: {host:?}"
+        );
+        // (b) The real constructor picks the session PATH B over the host A.
+        let mut options = ClaudeCodeOptions::default();
+        options.env.insert("PATH".to_string(), b_dir.clone());
+        let transport = SubprocessTransport::new(options).expect("the session PATH has a claude");
+        let chosen = transport.cli_path_for_test().to_path_buf();
+        assert!(
+            chosen.starts_with(&b_dir),
+            "the session PATH B is chosen over the host A: {chosen:?}"
+        );
+        let out = std::process::Command::new(&chosen).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("B-marker-552"),
+            "the chosen helper must be B: {chosen:?}"
+        );
+    }
+
+    /// The PARENT half: pins the host `PATH` to `A` for a freshly spawned test binary and
+    /// passes `B` in the environment, so the session `B` must win over a host `A` that is
+    /// genuinely selectable. Runs the child via a substring filter and asserts its `println`
+    /// sentinel, so a filter that matched nothing (0 tests, exit 0) cannot pass silently.
+    #[cfg(unix)]
+    #[test]
+    fn the_session_path_wins_over_a_host_homonym_in_an_isolated_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a_cli = a.path().join("claude");
+        let b_cli = b.path().join("claude");
+        std::fs::write(&a_cli, b"#!/bin/sh\necho A-marker-551\n").unwrap();
+        std::fs::write(&b_cli, b"#!/bin/sh\necho B-marker-552\n").unwrap();
+        for p in [&a_cli, &b_cli] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Host PATH = A first, then the runner's own (so every tool the child needs is there).
+        let mut host: Vec<_> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        host.insert(0, a.path().to_path_buf());
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "path_ab_isolated_child",
+                "--test-threads",
+                "1",
+                "--nocapture",
+            ])
+            .env("PATH", std::env::join_paths(&host).unwrap())
+            .env("NEXUS_PATH_AB_B", b.path().to_string_lossy().into_owned())
+            .output()
+            .expect("spawn the isolated child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PATH-AB-CHILD-RAN"),
+            "the isolated child must have run and passed; stdout={stdout:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     /// A process killed by a signal reads 128 + N, the shell convention the
     /// error text decodes (« killed by signal 15 (SIGTERM) »).
@@ -3103,7 +3461,16 @@ mod tests {
     /// lookup, no filesystem probing, nothing that depends on the host.
     #[tokio::test]
     async fn an_explicit_cli_path_is_used_without_searching() {
-        let path = PathBuf::from("/nonexistent/double/claude");
+        let dir = tempfile::tempdir().expect("isolated CLI fixture");
+        let path = dir.path().join("nonexistent-double-claude");
+        assert!(
+            path.is_absolute(),
+            "the configured CLI path is native and absolute"
+        );
+        assert!(
+            !path.exists(),
+            "construction must not require the CLI to exist"
+        );
         let options = ClaudeCodeOptions::builder().cli_path(&path).build();
 
         let transport = SubprocessTransport::new(options.clone()).expect("no search needed");
@@ -3125,7 +3492,16 @@ mod tests {
     /// usual places.
     #[test]
     fn for_print_mode_honours_an_explicit_cli_path() {
-        let path = PathBuf::from("/nonexistent/double/claude");
+        let dir = tempfile::tempdir().expect("isolated CLI fixture");
+        let path = dir.path().join("nonexistent-double-claude");
+        assert!(
+            path.is_absolute(),
+            "the configured CLI path is native and absolute"
+        );
+        assert!(
+            !path.exists(),
+            "construction must not require the CLI to exist"
+        );
         let options = ClaudeCodeOptions::builder().cli_path(&path).build();
         let transport =
             SubprocessTransport::for_print_mode(options, "the prompt".into()).expect("no search");

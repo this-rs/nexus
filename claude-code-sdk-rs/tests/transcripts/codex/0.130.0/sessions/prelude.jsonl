@@ -3,4 +3,6 @@
 {"op":"expect","method":"initialize","reply":{"userAgent":"fake_codex/0.130.0","codexHome":"/fake/codex-home","platformFamily":"unix","platformOs":"macos"}}
 {"op":"expect_notification","method":"initialized"}
 {"op":"expect","method":"thread/start","reply":{"thread":{"id":"thr_fake1","preview":"","modelProvider":"openai","createdAt":1730910000},"model":"gpt-fake"}}
+# Empty metadata deliberately leaves vision unknown; the image-specific fixture declares it.
+{"op":"expect","method":"model/list","reply":{"data":[]}}
 {"op":"notify","method":"thread/started","params":{"thread":{"id":"thr_fake1","preview":"","modelProvider":"openai","createdAt":1730910000}}}

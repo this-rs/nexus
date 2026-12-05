@@ -18,9 +18,10 @@ use fake_openai::FakeOpenAi;
 use futures::StreamExt;
 use native::*;
 use nexus_claude::agent::{
-    AgentEvent, AgentProvider, AgentSession, CancelScope, CostBasis, InputBlock, InterruptScope,
-    ModelPrice, PermissionDecision, PermissionScope, PolicyMode, ProviderError, ProviderKind,
-    ResumeToken, SessionSpec, StopReason, ToolOutput, ToolPattern, ToolPolicy, TurnInput,
+    AgentEvent, AgentProvider, AgentSession, CancelScope, CostBasis, ImageSupportSource,
+    InputBlock, InterruptScope, ModelPrice, PermissionDecision, PermissionScope, PolicyMode,
+    ProviderError, ProviderKind, ResumeToken, SessionSpec, StopReason, ToolOutput, ToolPattern,
+    ToolPolicy, TurnInput,
 };
 use nexus_claude::agent::{
     ModelInfo, ProviderHealth, SessionLimits, SystemPromptMode, SystemPromptSpec,
@@ -2058,6 +2059,7 @@ impl ModelEndpoint for SlowEndpoint {
             reasoning_field: None,
             context_window: Some(128_000),
             images: None,
+            images_source: ImageSupportSource::Unknown,
             checked_at_ms: 0,
         })
     }
@@ -5045,6 +5047,7 @@ impl ModelEndpoint for ScriptedEndpoint {
             reasoning_field: None,
             context_window: Some(128_000),
             images: None,
+            images_source: ImageSupportSource::Unknown,
             checked_at_ms: 0,
         })
     }

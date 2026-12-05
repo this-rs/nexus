@@ -262,7 +262,7 @@ impl EndpointGuard {
         let literal: Option<IpAddr> = host.parse().ok();
         let loopback_name = host == "localhost" || host.ends_with(".localhost");
         let loopback_literal = literal.is_some_and(|ip| classify_ip(ip) == IpClass::Loopback);
-        if !https && !(loopback_literal || loopback_name) {
+        if !(https || loopback_literal || loopback_name) {
             return Err(ProviderError::invalid(
                 "plain http is only allowed to the loopback interface; use https",
             ));

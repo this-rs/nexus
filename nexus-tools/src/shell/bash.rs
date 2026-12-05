@@ -79,7 +79,8 @@ impl Tool for BashTool {
          directory persists between calls. `timeout` is in milliseconds (default 120000, at most \
          600000). With run_in_background the command keeps running and its output file path is \
          returned; read it with Read, stop it with TaskStop. The command runs with an empty \
-         environment (PATH, LANG, TZ only) and a HOME of its own."
+         environment (PATH, locale, TZ and tooling explicitly authorized by the harness) \
+         and a HOME of its own."
     }
 
     fn input_schema(&self) -> Value {

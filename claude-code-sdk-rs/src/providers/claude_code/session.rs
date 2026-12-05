@@ -64,7 +64,9 @@ use crate::agent::{
 use crate::errors::SdkError;
 use crate::interactive::{InteractiveClient, dispatch_hook_from_registry};
 use crate::transport::remote::{RemoteProbe, probe_version};
-use crate::transport::subprocess::{find_claude_cli, get_cli_version_with_policy, min_cli_version};
+use crate::transport::subprocess::{
+    find_claude_cli, get_cli_version_in, get_cli_version_with_policy, min_cli_version,
+};
 use crate::types::{
     ClaudeCodeOptions, HookCallback, HookContext, HookInput, HookJSONOutput, HookMatcher,
     HookSpecificOutput, Message, PostToolUseHookSpecificOutput, PreToolUseHookSpecificOutput,
@@ -271,6 +273,28 @@ impl AgentProvider for ClaudeCodeProvider {
                         "{}: {why}",
                         remote.machine()
                     )));
+                },
+            }
+        } else if let Some(context) = &self.config.health_context {
+            match get_cli_version_in(
+                self.config.cli_path.as_deref(),
+                &self.config.env_policy,
+                context,
+            )
+            .await
+            {
+                Ok(version) => version,
+                Err(error) => {
+                    // The shared resolver refuses a missing CONFIGURED name;
+                    // keep that name in the health error rather than suggesting
+                    // that a different/default `claude` was the one requested.
+                    let error = match (self.config.cli_path.as_ref(), error) {
+                        (Some(path), SdkError::CliNotFound { .. }) => ProviderError::CliNotFound {
+                            program: path.display().to_string(),
+                        },
+                        (_, error) => error.into(),
+                    };
+                    return ProviderHealth::unavailable(error);
                 },
             }
         } else {

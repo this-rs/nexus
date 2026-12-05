@@ -40,13 +40,197 @@ pub enum SandboxLevel {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum HookSupport {
-    /// Hooks are callbacks inside the protocol: `SessionSpec::hooks` is honoured.
+    /// Hooks are callbacks inside the program's loop for the tool/compaction points
+    /// (`before_tool`, `after_tool`, `before_compaction`): `SessionSpec::hooks` is
+    /// honoured there. The lifecycle points served outside that loop are declared by
+    /// [`Capabilities::hook_points`].
     InProtocol,
     /// The provider can only launch a command; not used in v1 (no relay executable).
     Command,
-    /// No hook: `SessionSpec::hooks` is ignored and the host applies its fallback.
+    /// No hook in the tool/compaction loop: those three points of
+    /// `SessionSpec::hooks` are ignored and the host applies its fallback. The
+    /// lifecycle points the provider serves at boundaries it composes itself are
+    /// declared by [`Capabilities::hook_points`]; what is not served is named, point
+    /// by point, by `provider_notice { hooks_not_supported }` ([`HookPointLimit`]).
     #[default]
     None,
+}
+
+/// One point of [`SessionHooks`](crate::agent::SessionHooks) (contract §3), as a
+/// notice names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HookPoint {
+    /// Before a tool runs: the hook may inject, replace the input or deny.
+    BeforeTool,
+    /// After a tool ran: the hook's text follows the result in the same turn.
+    AfterTool,
+    /// Before a compaction: the hook's text joins the summary instructions.
+    BeforeCompaction,
+    /// Once, before the session's first turn.
+    SessionStart,
+    /// Before the prompt reaches the model: the hook may block the turn and add context.
+    UserPromptSubmit,
+    /// Right before a turn concludes: a block would keep it going.
+    BeforeStop,
+    /// Right before a sub-agent's turn concludes.
+    BeforeSubagentStop,
+    /// An observation only: the harness tells the host a person is awaited; nothing comes
+    /// back, and the turn does not wait for it.
+    Notification,
+}
+
+impl HookPoint {
+    /// Every point, in the contract's order.
+    pub const ALL: [Self; 8] = [
+        Self::BeforeTool,
+        Self::AfterTool,
+        Self::BeforeCompaction,
+        Self::SessionStart,
+        Self::UserPromptSubmit,
+        Self::BeforeStop,
+        Self::BeforeSubagentStop,
+        Self::Notification,
+    ];
+
+    /// The point's spelling in a notice (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeTool => "before_tool",
+            Self::AfterTool => "after_tool",
+            Self::BeforeCompaction => "before_compaction",
+            Self::SessionStart => "session_start",
+            Self::UserPromptSubmit => "user_prompt_submit",
+            Self::BeforeStop => "before_stop",
+            Self::BeforeSubagentStop => "before_subagent_stop",
+            Self::Notification => "notification",
+        }
+    }
+
+    /// Whether the point belongs to the tool/compaction loop — the three that
+    /// [`Capabilities::hooks`] governs.
+    pub fn in_loop(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeTool | Self::AfterTool | Self::BeforeCompaction
+        )
+    }
+}
+
+/// The lifecycle points of [`SessionHooks`](crate::agent::SessionHooks) a provider
+/// serves **outside** its tool/compaction loop — the boundaries it composes itself:
+/// `session_start` before the first turn, `user_prompt_submit` before the model
+/// request, `notification` when a tool waits for a person.
+///
+/// Absent on [`Capabilities`] (`None`): every point follows `hooks` (`InProtocol` →
+/// all), so a provider that declares nothing new keeps its meaning and its snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HookPoints {
+    /// `session_start` is called once, before the first turn.
+    pub session_start: bool,
+    /// `user_prompt_submit` is called before the request; a block sends none.
+    pub user_prompt_submit: bool,
+    /// `before_stop` is called at the end of a turn.
+    pub before_stop: bool,
+    /// `before_subagent_stop` is called at the end of a sub-agent's turn.
+    pub before_subagent_stop: bool,
+    /// `notification` is called (never awaited) when a call waits for a person.
+    pub notification: bool,
+}
+
+impl HookPoints {
+    /// Serves none of them.
+    pub const NONE: Self = Self {
+        session_start: false,
+        user_prompt_submit: false,
+        before_stop: false,
+        before_subagent_stop: false,
+        notification: false,
+    };
+
+    /// Whether this point is served. The loop points are [`Capabilities::hooks`]'
+    /// business: always `false` here.
+    pub fn serves(self, point: HookPoint) -> bool {
+        match point {
+            HookPoint::SessionStart => self.session_start,
+            HookPoint::UserPromptSubmit => self.user_prompt_submit,
+            HookPoint::BeforeStop => self.before_stop,
+            HookPoint::BeforeSubagentStop => self.before_subagent_stop,
+            HookPoint::Notification => self.notification,
+            HookPoint::BeforeTool | HookPoint::AfterTool | HookPoint::BeforeCompaction => false,
+        }
+    }
+}
+
+/// Why one hook point cannot be honoured by a provider whose
+/// [`Capabilities::hooks`] is not [`HookSupport::InProtocol`].
+///
+/// Declared per point (HOOKS-PARITE, 04/12/2026): a protocol that only announces a
+/// call, or carries no channel for what the hook answers, says so with one of
+/// these; it never calls an announcement a control point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HookPointLimit {
+    /// The protocol announces the point with a notification nothing answers: it can
+    /// be observed, never blocked, never replaced, and nothing can be injected
+    /// before it. A notification is not a control point — in particular, an event
+    /// emitted once the call started never controls what happens before it.
+    AnnouncementOnly,
+    /// The point is announced (the tool ended), but no channel carries the host's
+    /// text to the model before its next turn: `after_tool` could only be played at
+    /// the next turn's boundary, never inside the turn that ran the tool.
+    NoMidTurnInjection,
+    /// The signal exists (a compaction started or ended) and carries no instruction
+    /// channel: the text a `before_compaction` hook returns has nowhere to go.
+    NoInstructionChannel,
+    /// The protocol carries no such event at all.
+    NotCarried,
+}
+
+impl HookPointLimit {
+    /// Its spelling in `hooks_not_supported`'s `data.points` (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AnnouncementOnly => "announcement_only",
+            Self::NoMidTurnInjection => "no_mid_turn_injection",
+            Self::NoInstructionChannel => "no_instruction_channel",
+            Self::NotCarried => "not_carried",
+        }
+    }
+}
+
+/// The `data` of a `provider_notice { kind: "hooks_not_supported" }`: the points the
+/// provider serves (`honored`) and, for every point it does not serve, why the
+/// protocol cannot.
+///
+/// `points` must cover exactly the points [`Capabilities::serves_hook`] says are not
+/// served: the conformance suite refuses a notice that forgets one, adds one, or
+/// contradicts the capability.
+pub fn hooks_not_supported_data(
+    provider: &str,
+    caps: &Capabilities,
+    points: &[(HookPoint, HookPointLimit)],
+) -> serde_json::Value {
+    let honoured: Vec<&str> = HookPoint::ALL
+        .into_iter()
+        .filter(|point| caps.serves_hook(*point))
+        .map(HookPoint::as_str)
+        .collect();
+    let mut named = serde_json::Map::new();
+    for (point, limit) in points {
+        named.insert(
+            point.as_str().to_owned(),
+            serde_json::Value::String(limit.as_str().to_owned()),
+        );
+    }
+    serde_json::json!({
+        "provider": provider,
+        "honored": honoured,
+        "points": named,
+    })
 }
 
 /// How the provider reports sub-agents.
@@ -107,6 +291,28 @@ pub struct ContextWindow {
     pub source: ContextWindowSource,
 }
 
+/// Why an adapter accepts or refuses images. A declaration is not a vision test.
+/// `Unknown` plus `images: false` is conservative, not a negative model verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ImageSupportSource {
+    /// The adapter's transport, not a model measurement.
+    Adapter,
+    /// A model catalogue declaration.
+    Catalog,
+    /// A protocol handshake declaration for this session.
+    Reported,
+    /// An explicit instance configuration.
+    Configured,
+    /// A vision-specific probe, not just a successful tool/text turn.
+    Probed,
+    /// No evidence (also the default when reading older snapshots).
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// What a provider can do for a given model.
 ///
 /// Build with [`Capabilities::none`] and set the fields; the struct is
@@ -125,8 +331,13 @@ pub struct Capabilities {
     pub secret_isolation: bool,
     /// MCP servers can be attached to one session.
     pub per_session_mcp: bool,
-    /// How hooks run.
+    /// How hooks run in the tool/compaction loop.
     pub hooks: HookSupport,
+    /// The lifecycle points of `SessionHooks` served outside that loop (contract v12,
+    /// additive). Absent: derived from `hooks` (`InProtocol` → all), so an older
+    /// provider or snapshot keeps its meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_points: Option<HookPoints>,
     /// How sub-agents are reported.
     pub subagents: SubagentSupport,
     /// The provider signals context compaction.
@@ -142,6 +353,9 @@ pub struct Capabilities {
     pub thinking: bool,
     /// The provider accepts image input.
     pub images: bool,
+    /// Evidence behind `images` (v11). Never infer a model limitation from `unknown`.
+    #[serde(default)]
+    pub images_source: ImageSupportSource,
     /// The model can call tools.
     pub tools: bool,
     /// Context window, when known. `None` is never read as a default size.
@@ -177,12 +391,14 @@ impl Capabilities {
             secret_isolation: false,
             per_session_mcp: false,
             hooks: HookSupport::None,
+            hook_points: None,
             subagents: SubagentSupport::None,
             compaction_signal: false,
             compaction_manual: false,
             compaction_model: false,
             thinking: false,
             images: false,
+            images_source: ImageSupportSource::Unknown,
             tools: false,
             context_window: None,
             set_model_live: false,
@@ -195,21 +411,39 @@ impl Capabilities {
         }
     }
 
-    /// Names of the 21 fields, in declaration order. The conformance suite walks
+    /// Whether the provider serves this point of [`SessionHooks`](crate::agent::SessionHooks)
+    /// (contract §5).
+    ///
+    /// The three points of the tool/compaction loop follow [`Self::hooks`]; the
+    /// lifecycle points follow [`Self::hook_points`] when it is set, and `hooks`
+    /// otherwise — so a provider that declares nothing new keeps the old meaning.
+    pub fn serves_hook(&self, point: HookPoint) -> bool {
+        if point.in_loop() {
+            return self.hooks == HookSupport::InProtocol;
+        }
+        match self.hook_points {
+            Some(points) => points.serves(point),
+            None => self.hooks == HookSupport::InProtocol,
+        }
+    }
+
+    /// Names of the 23 fields, in declaration order. The conformance suite walks
     /// this list so that a capability added without a scenario fails a test.
-    pub const FIELDS: [&'static str; 21] = [
+    pub const FIELDS: [&'static str; 23] = [
         "interactive_permissions",
         "permission_scopes",
         "sandbox",
         "secret_isolation",
         "per_session_mcp",
         "hooks",
+        "hook_points",
         "subagents",
         "compaction_signal",
         "compaction_manual",
         "compaction_model",
         "thinking",
         "images",
+        "images_source",
         "tools",
         "context_window",
         "set_model_live",
@@ -239,6 +473,7 @@ mod tests {
             value: 1,
             source: ContextWindowSource::Assumed,
         });
+        caps.hook_points = Some(HookPoints::NONE);
         let value = serde_json::to_value(&caps).unwrap();
         let keys: Vec<&str> = value
             .as_object()
@@ -280,5 +515,17 @@ mod tests {
             serde_json::from_value::<Capabilities>(json).unwrap(),
             declared
         );
+    }
+
+    #[test]
+    fn image_provenance_reads_old_and_future_snapshots_conservatively() {
+        let mut old = serde_json::to_value(Capabilities::none()).unwrap();
+        old.as_object_mut().unwrap().remove("images_source");
+        let back: Capabilities = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(back.images_source, ImageSupportSource::Unknown);
+        assert!(!back.images);
+        old["images_source"] = serde_json::json!("future_source");
+        let back: Capabilities = serde_json::from_value(old).unwrap();
+        assert_eq!(back.images_source, ImageSupportSource::Unknown);
     }
 }

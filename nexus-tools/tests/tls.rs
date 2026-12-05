@@ -43,6 +43,10 @@ async fn server(name: &str) -> (SocketAddr, CertificateDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+    #[allow(
+        deprecated,
+        reason = "the fixture must use the same intentional ring provider as the client"
+    )]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

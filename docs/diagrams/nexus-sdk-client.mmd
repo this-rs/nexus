@@ -1,6 +1,7 @@
 %% name: nexus-sdk-client
 %% covers: claude-code-sdk-rs/src/client.rs, claude-code-sdk-rs/src/internal_query.rs, claude-code-sdk-rs/src/query.rs
-%% verified: 18865f7
+%% verified: d3ee1e2c
+%% Test-isolation follow-up 2fb000dc: the ten HOME/email fixtures share the global serial_test lock with cli_download. Runtime arrows unchanged; the XDG assertion is retained. Proof: all-features SDK lib 1255 passed / 2 ignored after the reproduced parallel HOME failure.
 flowchart TD
     subgraph legend["Légende"]
         direction LR
@@ -25,11 +26,11 @@ flowchart TD
         q_query -->|"QueryInput::Text"| q_print
         q_query -->|"QueryInput::Stream — refusé"| q_unsupported
         q_unsupported["🔴 SdkError::NotSupported<br/>le mode flux d'entrée n'est pas implémenté<br/>bien que QueryInput::Stream soit public"]
-        q_print["🟠 query_print_mode()<br/>appelle build_cli_command (--output-format stream-json, --print) ;<br/>depuis le 2026-10-05 la commande part de transport::spawn::isolated_command<br/>(options.env_policy ; défaut InheritAll = inchangé) — et depuis N6 le MÊME constructeur que le flux : build_cli_command en mode Print (options du flux, permission_mode_native et mcp_config_via_file honorés ; --print -- prompt en dernier, stdin laissé tel quel)<br/><i>vérifié : tests/print_mode_unified.rs, fixtures d’argv</i>"]
+        q_print["✅ query_print_mode()<br/>resolve_cli_path(options), puis build_cli_command en mode Print : mêmes règles de résolution que le transport ; options.env_policy, flags, permission_mode_native et fichier MCP honorés ; --print -- prompt en dernier, stdin laissé tel quel.<br/>Le contexte local du builder installe PATH/cwd depuis les options ; aucun préflight --version dans query.<br/><i>vérifié : tests/print_mode_unified.rs, query_print_mode_cli_path et claude_path_boundary (query : marqueur ouverture seul, résultat fake complet)</i>"]
         q_print --> q_find
-        q_find["🔴 find_claude_cli()<br/>options.cli_path est ignoré ici,<br/>contrairement à SubprocessTransport::new()"]
-        q_find -->|"introuvable"| q_notfound["🟠 SdkError::CliNotFound"]
-        q_find -->|"trouvé"| q_spawn["🟠 cmd.spawn()<br/>échec → SdkError::ProcessError"]
+        q_find["✅ resolve_cli_path(options) / LocalCliContext::explicit_cli<br/>options.cli_path honoré : nom configuré cherché sur le PATH capturé, chemin relatif contre cwd, absolu conservé ; candidat absolu sans réencoder le cwd dans PATH.<br/>Sans cli_path, découverte historique host/cache/install conservée ; branche distante inchangée.<br/><i>vérifié : fixtures locales claude_path_boundary, y compris cwd contenant : ; pas d’attestation compte/SSH/Windows</i>"]
+        q_find -->|"nom configuré absent / découverte introuvable"| q_notfound["✅ ConfigError pour nom explicite absent ;<br/>CliNotFound si la découverte échoue ;<br/>pas de remplacement d’un nom configuré"]
+        q_find -->|"résolu — sans sonde version"| q_spawn["🟠 cmd.spawn()<br/>échec → SdkError::ProcessError"]
         q_spawn --> q_stdout
         q_stdout["🟠 tâche stdout<br/>parse_message() par ligne"]
         q_stdout -->|"JSON illisible"| q_drop["🔴 ligne jetée en debug!<br/>l'appelant ne voit jamais l'erreur"]

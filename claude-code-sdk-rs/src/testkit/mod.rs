@@ -65,12 +65,20 @@ pub fn full_capabilities() -> Capabilities {
     capabilities.secret_isolation = true;
     capabilities.per_session_mcp = true;
     capabilities.hooks = HookSupport::InProtocol;
+    capabilities.hook_points = Some(crate::agent::HookPoints {
+        session_start: true,
+        user_prompt_submit: true,
+        before_stop: true,
+        before_subagent_stop: true,
+        notification: true,
+    });
     capabilities.subagents = SubagentSupport::Nested;
     capabilities.compaction_signal = true;
     capabilities.compaction_manual = true;
     capabilities.compaction_model = true;
     capabilities.thinking = true;
     capabilities.images = true;
+    capabilities.images_source = crate::agent::ImageSupportSource::Adapter;
     capabilities.tools = true;
     capabilities.context_window = Some(ContextWindow {
         value: 200_000,

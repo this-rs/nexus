@@ -250,7 +250,7 @@ pub struct AgentInfo {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCapabilities {
-    /// Images accepted (never used: A12).
+    /// Image prompt blocks accepted by this agent connection.
     #[serde(default)]
     pub image: bool,
     /// Audio accepted.
@@ -454,13 +454,40 @@ pub struct LoadSessionResult {
 // session/prompt, session/cancel, session/set_mode
 // ---------------------------------------------------------------------------
 
-/// A text block of a prompt (images are never sent: A12).
+/// A text block of a prompt (kept as a public compatibility helper).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextBlock {
     /// Always `"text"`.
     pub r#type: String,
     /// The text.
     pub text: String,
+}
+
+/// User prompt content on ACP v1. Image blocks require `promptCapabilities.image`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum PromptBlock {
+    /// Plain text.
+    #[serde(rename = "text")]
+    Text {
+        /// The text content.
+        text: String,
+    },
+    /// Base64 image bytes, not a data URI (ACP content specification).
+    #[serde(rename = "image")]
+    Image {
+        /// MIME type of the bytes.
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        /// Standard base64 without a data prefix.
+        data: String,
+    },
+}
+
+impl From<TextBlock> for PromptBlock {
+    fn from(block: TextBlock) -> Self {
+        Self::Text { text: block.text }
+    }
 }
 
 /// `session/prompt` parameters.
@@ -470,7 +497,7 @@ pub struct PromptParams {
     /// Session.
     pub session_id: String,
     /// Content blocks.
-    pub prompt: Vec<TextBlock>,
+    pub prompt: Vec<PromptBlock>,
 }
 
 /// Token usage of a prompt response (**unstable** in the specification, NOT VERIFIED).

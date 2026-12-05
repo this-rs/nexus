@@ -1,5 +1,5 @@
 //! The `codex app-server` process: launched through the single launcher
-//! ([`isolated_command`]), JSONL on stdio, request/response correlation, and a
+//! ([`isolated_command_in`]), JSONL on stdio, request/response correlation, and a
 //! shutdown that kills the whole process tree.
 //!
 //! One process per session. The reader task parses every line: a response goes to
@@ -31,7 +31,7 @@ use super::wire::{self, Frame, RpcError};
 use crate::agent::{ProviderError, redact};
 use crate::providers::claude_code::cancel;
 use crate::providers::lines::{BoundedLines, Line, too_long_error};
-use crate::transport::spawn::{EnvPolicy, isolated_command};
+use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// What the reader hands the session.
 #[derive(Debug)]
@@ -79,6 +79,19 @@ pub struct Launch {
 
 type Waiting = oneshot::Sender<Result<Value, RpcError>>;
 
+/// How a request ended, when the difference matters (see
+/// [`Process::request_classified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// The request never left this process.
+    NotWritten,
+    /// The server answered with an error: it never ran the call.
+    Refused,
+    /// The outcome is unknown: a timeout, a dead reader, a partial write. The call may
+    /// be running.
+    Indeterminate,
+}
+
 /// A running `codex app-server`.
 pub struct Process {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
@@ -111,8 +124,15 @@ pub fn spawn_error(error: &std::io::Error, program: &std::path::Path) -> Provide
 }
 
 /// Builds the command of a launch: the single launcher, then explicit variables.
+///
+/// A bare `launch.program` (`codex`) is resolved against the `PATH` the launch sets — the
+/// operator's, from `env_set` — not the server's inherited one: the binary that runs is
+/// the one the session's environment selects, so a `codex` the operator pointed at wins
+/// over a homonym the server happened to have earlier in its own `PATH`.
 pub fn command(launch: &Launch) -> tokio::process::Command {
-    let mut cmd = isolated_command(&launch.program, &launch.env_policy);
+    let context = LaunchContext::from_env(launch.env.iter().map(|(name, value)| (name, value)))
+        .with_cwd(launch.cwd.clone());
+    let mut cmd = isolated_command_in(&launch.program, &launch.env_policy, &context);
     cmd.args(&launch.args).current_dir(&launch.cwd);
     for (name, value) in &launch.env {
         cmd.env(name, value);
@@ -237,6 +257,63 @@ impl Process {
                 Err(ProviderError::Timeout {
                     after_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
                 })
+            },
+        }
+    }
+
+    /// Sends a request whose failure needs to be classified: an error that proves the
+    /// request never left (`NotWritten`), one that proves the server refused it
+    /// (`Refused`), and one that leaves the outcome unknown (`Indeterminate`: a timeout,
+    /// a dead reader — the request may have been executed).
+    ///
+    /// A caller that reserves a turn must not free it on an `Indeterminate` failure: the
+    /// server may be running the very call whose answer was lost.
+    pub async fn request_classified(
+        &self,
+        method: &str,
+        params: Value,
+        within: Duration,
+    ) -> Result<Value, (ProviderError, RequestFailure)> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, sender);
+        if let Err(error) = self.write(&wire::request_line(id, method, params)).await {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            // A partial write is not distinguishable from a complete one here: the bytes
+            // may have reached the server before the error.
+            return Err((error, RequestFailure::Indeterminate));
+        }
+        match tokio::time::timeout(within, receiver).await {
+            Ok(Ok(Ok(result))) => Ok(result),
+            // The server answered with an error: it processed the request, so no call
+            // exists behind it.
+            Ok(Ok(Err(RpcError { code, message }))) => Err((
+                if code == -32001 {
+                    ProviderError::Overloaded
+                } else {
+                    ProviderError::protocol(format!("`{method}` refused ({code}): {message}"))
+                },
+                RequestFailure::Refused,
+            )),
+            // The reader dropped the sender: the process died, possibly after running it.
+            Ok(Err(_)) => Err((self.died_error(), RequestFailure::Indeterminate)),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+                Err((
+                    ProviderError::Timeout {
+                        after_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    RequestFailure::Indeterminate,
+                ))
             },
         }
     }

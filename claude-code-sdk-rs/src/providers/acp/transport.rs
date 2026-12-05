@@ -1,4 +1,4 @@
-//! The agent process: launched through the single launcher ([`isolated_command`]),
+//! The agent process: launched through the single launcher ([`isolated_command_in`]),
 //! JSON-RPC lines on stdio, request/response correlation, and a shutdown that kills
 //! the whole process tree.
 //!
@@ -41,7 +41,7 @@ use super::wire::{self, Frame, RpcError};
 use crate::agent::{ProviderError, redact};
 use crate::providers::claude_code::cancel;
 use crate::providers::lines::{BoundedLines, Line, too_long_error};
-use crate::transport::spawn::{EnvPolicy, isolated_command};
+use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// What the reader hands the session.
 #[derive(Debug)]
@@ -128,8 +128,15 @@ pub fn spawn_error(error: &std::io::Error, program: &std::path::Path) -> Provide
 }
 
 /// Builds the command of a launch: the single launcher, then explicit variables.
+///
+/// A bare `launch.program` (`npx`, `opencode`, the agent's `argv[0]`) is resolved against
+/// the `PATH` the launch sets — the operator's, from the instance's `env` — not the
+/// server's inherited one, so the program the session's environment selects is the one
+/// that runs (never a homonym earlier in the server's own `PATH`).
 pub fn command(launch: &Launch) -> tokio::process::Command {
-    let mut cmd = isolated_command(&launch.program, &launch.env_policy);
+    let context = LaunchContext::from_env(launch.env.iter().map(|(name, value)| (name, value)))
+        .with_cwd(launch.cwd.clone());
+    let mut cmd = isolated_command_in(&launch.program, &launch.env_policy, &context);
     cmd.args(&launch.args).current_dir(&launch.cwd);
     for (name, value) in &launch.env {
         cmd.env(name, value);

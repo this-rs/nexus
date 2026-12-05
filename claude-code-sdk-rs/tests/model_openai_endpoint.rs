@@ -14,7 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fake_openai::FakeOpenAi;
 use futures::StreamExt;
-use nexus_claude::agent::{CredentialRef, CredentialResolver, HealthStatus, ProviderError, Secret};
+use nexus_claude::agent::{
+    CredentialRef, CredentialResolver, HealthStatus, ImageSupportSource, ProviderError, Secret,
+};
 use nexus_claude::model::{
     ChatMessage, CompletionChunk, CompletionRequest, DnsResolver, EndpointQuirks, FinishReason,
     ModelEndpoint, OpenAiEndpoint, OpenAiEndpointConfig, ToolCallChunk, ToolSpec,
@@ -1326,6 +1328,11 @@ async fn the_catalogue_decides_vision_before_any_pixel_is_sent() {
         ]));
         let probe = endpoint(&server, probing()).probe("m").await.unwrap();
         assert_eq!(probe.images, Some(expected), "{modality}");
+        assert_eq!(
+            probe.images_source,
+            ImageSupportSource::Catalog,
+            "{modality}"
+        );
         // One request only, the tool probe: the pixel was never sent.
         let bodies = chat_bodies(&server);
         assert_eq!(bodies.len(), 1, "{modality}: {bodies:?}");
@@ -1343,6 +1350,9 @@ async fn a_silent_catalogue_gets_one_pixel_and_a_completion_means_vision() {
     let endpoint = endpoint(&server, probing());
     let probe = endpoint.probe("m").await.unwrap();
     assert_eq!(probe.images, Some(true));
+    // A pixel probe that completed is the vision-specific probe: `Probed`, never
+    // the tool/text probe's by-product.
+    assert_eq!(probe.images_source, ImageSupportSource::Probed);
     let bodies = chat_bodies(&server);
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     let pixel = &bodies[1];
@@ -1364,7 +1374,10 @@ async fn a_silent_catalogue_gets_one_pixel_and_a_completion_means_vision() {
     assert!(pixel.get("tools").is_none());
     // Cached with the probe: asking again sends nothing.
     assert_eq!(endpoint.probe("m").await.unwrap().images, Some(true));
-    assert_eq!(endpoint.probe_images("m").await, Some(true));
+    assert_eq!(
+        endpoint.probe_images("m").await,
+        Some((true, ImageSupportSource::Probed))
+    );
     assert_eq!(chat_bodies(&server).len(), 2);
 }
 
@@ -1416,6 +1429,7 @@ async fn without_the_probe_the_declaration_speaks_and_the_catalogue_still_wins()
     let server = FakeOpenAi::start(json!([probe_sse(true, None), catalogue_route(None)]));
     let probe = endpoint(&server, declared(None)).probe("m").await.unwrap();
     assert_eq!(probe.images, None);
+    assert_eq!(probe.images_source, ImageSupportSource::Unknown);
     assert_eq!(chat_bodies(&server).len(), 1);
     // The instance declares vision for its models: taken, without a request.
     let server = FakeOpenAi::start(json!([probe_sse(true, None), catalogue_route(None)]));
@@ -1424,6 +1438,8 @@ async fn without_the_probe_the_declaration_speaks_and_the_catalogue_still_wins()
         .await
         .unwrap();
     assert_eq!(probe.images, Some(true));
+    // A declaration is `configured`, never `probed`: no pixel was sent.
+    assert_eq!(probe.images_source, ImageSupportSource::Configured);
     assert_eq!(chat_bodies(&server).len(), 1);
     // The catalogue knows better than the declaration.
     let server = FakeOpenAi::start(json!([
@@ -1435,6 +1451,7 @@ async fn without_the_probe_the_declaration_speaks_and_the_catalogue_still_wins()
         .await
         .unwrap();
     assert_eq!(probe.images, Some(false));
+    assert_eq!(probe.images_source, ImageSupportSource::Catalog);
 }
 
 #[tokio::test]
@@ -1447,10 +1464,16 @@ async fn a_model_without_tools_is_still_asked_for_its_vision() {
     let endpoint = endpoint(&server, probing());
     let error = expect_err(endpoint.probe("m").await);
     assert_eq!(error, ProviderError::ModelNoTools { model: "m".into() });
-    assert_eq!(endpoint.probe_images("m").await, Some(true));
+    assert_eq!(
+        endpoint.probe_images("m").await,
+        Some((true, ImageSupportSource::Probed))
+    );
     assert_eq!(chat_bodies(&server).len(), 2);
     // Cached like the probe.
-    assert_eq!(endpoint.probe_images("m").await, Some(true));
+    assert_eq!(
+        endpoint.probe_images("m").await,
+        Some((true, ImageSupportSource::Probed))
+    );
     assert_eq!(chat_bodies(&server).len(), 2);
 }
 
@@ -1467,9 +1490,15 @@ async fn an_open_vision_question_is_asked_again_not_cached_as_unknown() {
     ]));
     let endpoint = endpoint(&server, probing());
     assert_eq!(endpoint.probe_images("m").await, None);
-    assert_eq!(endpoint.probe_images("m").await, Some(true));
+    assert_eq!(
+        endpoint.probe_images("m").await,
+        Some((true, ImageSupportSource::Probed))
+    );
     // Established now: cached, nothing more is sent.
-    assert_eq!(endpoint.probe_images("m").await, Some(true));
+    assert_eq!(
+        endpoint.probe_images("m").await,
+        Some((true, ImageSupportSource::Probed))
+    );
     let pixels = chat_bodies(&server)
         .iter()
         .filter(|body| body.to_string().contains("image_url"))

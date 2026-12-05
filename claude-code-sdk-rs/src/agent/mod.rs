@@ -32,11 +32,13 @@ pub mod policy;
 pub mod quota;
 pub mod registry;
 pub mod resume;
+pub mod roots;
 pub mod spec;
 
 pub use capabilities::{
-    Capabilities, ContextWindow, ContextWindowSource, CostBasis, HookSupport, PermissionScope,
-    SandboxLevel, SubagentSupport,
+    Capabilities, ContextWindow, ContextWindowSource, CostBasis, HookPoint, HookPointLimit,
+    HookPoints, HookSupport, ImageSupportSource, PermissionScope, SandboxLevel, SubagentSupport,
+    hooks_not_supported_data,
 };
 pub use credentials::{
     CredentialRef, CredentialResolver, EnvCredentialResolver, KnownSecrets, RecordingResolver,
@@ -57,6 +59,10 @@ pub use registry::{
     SecurityGate,
 };
 pub use resume::{ResumeFingerprint, ResumeIncompatible, ResumeToken};
+pub use roots::{
+    DroppedRoot, RootProblem, Roots, is_recognized_system_alias, is_system_alias,
+    system_alias_pairs,
+};
 pub use spec::{
     CancelOutcome, CancelScope, CompactOutcome, CompactionDirective, CompactionInfo, EnvSpec,
     HookReply, HookVerdict, InputBlock, InterruptOutcome, InterruptScope, Lineage, McpServerSpec,
@@ -72,7 +78,7 @@ pub use spec::{
 /// [`ResumeToken`]) or a trait signature changes. The JSON snapshots in
 /// `tests/agent_contract_snapshots.rs` carry it: changing a shape without
 /// changing the version fails that test.
-pub const CONTRACT_VERSION: u32 = 10;
+pub const CONTRACT_VERSION: u32 = 12;
 
 /// Events of a turn, or of the out-of-band channel.
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
@@ -213,6 +219,9 @@ pub struct ModelInfo {
     /// Whether the model accepts images, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_images: Option<bool>,
+    /// Input types declared by a model catalogue, when present. Absence is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
     /// Whether the model emits reasoning, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
@@ -233,6 +242,7 @@ impl ModelInfo {
             context_window: None,
             supports_tools: None,
             supports_images: None,
+            input_modalities: None,
             supports_thinking: None,
             is_default: false,
             pricing: None,

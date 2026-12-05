@@ -62,9 +62,9 @@ use async_trait::async_trait;
 
 use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
-    CostBasis, HookSupport, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope,
-    ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel, SessionLimits,
-    SessionSpec, SystemPromptSpec,
+    CostBasis, HookSupport, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo,
+    PermissionScope, ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel,
+    SessionLimits, SessionSpec, SystemPromptSpec,
 };
 use crate::model::{ChatMessage, EndpointProbe, ModelEndpoint, PriceTable};
 
@@ -344,21 +344,32 @@ impl ModelFacts {
         }
     }
 
-    /// Whether `model` takes images: what the probe found (catalogue, pixel
-    /// probe or declaration, in that order), else what the catalogue read by
-    /// `catalog()` says of it; `false` when nothing said.
-    pub(crate) fn images(&self, model: &str, probe: Option<&EndpointProbe>) -> bool {
-        probe
-            .and_then(|probe| probe.images)
-            .or_else(|| {
-                self.catalog
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .find(|info| info.id == model)
-                    .and_then(|info| info.supports_images)
-            })
-            .unwrap_or(false)
+    /// Whether `model` takes images, and the evidence behind it (v11): what the
+    /// probe found (catalogue, pixel probe or declaration, in that order), else
+    /// what the catalogue read by `catalog()` says of it; `(false, Unknown)`
+    /// when nothing said — a conservative `false`, never a negative model
+    /// verdict.
+    pub(crate) fn images(
+        &self,
+        model: &str,
+        probe: Option<&EndpointProbe>,
+    ) -> (bool, ImageSupportSource) {
+        if let Some(probe) = probe
+            && let Some(images) = probe.images
+        {
+            return (images, probe.images_source);
+        }
+        if let Some(images) = self
+            .catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|info| info.id == model)
+            .and_then(|info| info.supports_images)
+        {
+            return (images, ImageSupportSource::Catalog);
+        }
+        (false, ImageSupportSource::Unknown)
     }
 
     /// The window, the cost basis and the vision that govern a turn on `model`:
@@ -386,8 +397,12 @@ impl ModelFacts {
         // is still asked on its own, from the catalogue (and the pixel probe when
         // the instance allows it), cached by the endpoint.
         let images = match &probe {
-            Some(_) => self.images(model, probe.as_ref()),
-            None => endpoint.probe_images(model).await.unwrap_or(false),
+            Some(_) => self.images(model, probe.as_ref()).0,
+            None => endpoint
+                .probe_images(model)
+                .await
+                .map(|(images, _)| images)
+                .unwrap_or(false),
         };
         ActiveFacts {
             window: self.context_window(model, probe.as_ref()).map(|w| w.value),
@@ -409,12 +424,16 @@ pub(crate) struct ActiveFacts {
 /// The record of a model that refused tools. Its vision is asked on its own: a
 /// model without tools may still see images.
 async fn no_tools_probe(endpoint: &dyn ModelEndpoint, model: &str) -> EndpointProbe {
+    let images = endpoint.probe_images(model).await;
     EndpointProbe {
         tools: false,
         parallel_tools: None,
         reasoning_field: None,
         context_window: None,
-        images: endpoint.probe_images(model).await,
+        images: images.map(|(images, _)| images),
+        images_source: images
+            .map(|(_, source)| source)
+            .unwrap_or(ImageSupportSource::Unknown),
         checked_at_ms: crate::agent::now_ms(),
     }
 }
@@ -801,7 +820,21 @@ impl AgentProvider for NativeProvider {
             .is_some_and(|probe| probe.reasoning_field.is_some());
         capabilities.context_window = self.context_window(model, probe.as_ref());
         capabilities.cost = self.cost_basis(model);
-        capabilities.images = self.facts.images(model, probe.as_ref());
+        let (images, images_source) = self.facts.images(model, probe.as_ref());
+        // The instance's declaration is a config-time fact, read synchronously so
+        // a declared vision shows without waiting for any probe. It speaks only
+        // when neither the catalogue nor a probe said (Unknown) — the catalogue
+        // and the probe both win over the declaration.
+        let (images, images_source) = if images_source == ImageSupportSource::Unknown {
+            self.endpoint
+                .declared_vision()
+                .map(|declared| (declared, ImageSupportSource::Configured))
+                .unwrap_or((images, images_source))
+        } else {
+            (images, images_source)
+        };
+        capabilities.images = images;
+        capabilities.images_source = images_source;
         // Sessions get `nexus-tools` (and its `Bash`) by default: each one says whether it has it.
         capabilities.background_tasks = capabilities.tools && self.config.default_tools.is_some();
         // The harness's own question tool (P18), for a model that can call it.

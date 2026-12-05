@@ -12,6 +12,14 @@
 //!
 //! Unknown fields are always ignored (a newer server may add some); a field this
 //! adapter reads is `Option` unless the adapter cannot work without it.
+//!
+//! Later measured exception: the `config` overrides of thread/start and thread/resume
+//! are checked against the captured stable 0.160.0/0.162.1 schemas. Dotted MCP PATH
+//! overrides were exercised on a local 0.162.1 app-server with two real fake MCP
+//! children and all networking forbidden (HOST-TOOLCHAIN); no model turn was sent.
+//! A second offline measurement used stable thread/inject_items to store SYNTHETIC
+//! history, then resumed it in a fresh process with two new server PATHs. Neither
+//! measurement attests a real model conversation or an account-backed tool.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -260,6 +268,9 @@ pub struct ThreadStartParams {
     pub approval_policy: ApprovalPolicy,
     /// Sandbox.
     pub sandbox: SandboxMode,
+    /// Per-thread config overrides, using dotted keys (stable app-server surface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Map<String, Value>>,
     /// System prompt, `replace` mode (NOT VERIFIED: field name from memory).
     #[serde(
         default,
@@ -298,6 +309,9 @@ pub struct ThreadResumeParams {
     /// Sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxMode>,
+    /// The same scoped config overrides as a fresh thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Map<String, Value>>,
 }
 
 /// A thread, as much as the adapter reads.
@@ -317,7 +331,7 @@ pub struct ThreadResult {
     pub model: Option<String>,
 }
 
-/// One input of `turn/start`. Text only: `images` is declared absent (A12).
+/// One input of `turn/start` on the stable app-server surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum UserInput {
@@ -326,6 +340,19 @@ pub enum UserInput {
     Text {
         /// The text.
         text: String,
+    },
+    /// Remote image or a data URI. `TurnInput` base64 images use a data URI,
+    /// avoiding temporary files and a second filesystem permission envelope.
+    #[serde(rename = "image")]
+    Image {
+        /// URL or `data:image/*;base64,...`.
+        url: String,
+    },
+    /// A local image already owned by the caller (not produced from base64 input).
+    #[serde(rename = "localImage")]
+    LocalImage {
+        /// Absolute image path in the app-server's filesystem.
+        path: String,
     },
 }
 
@@ -948,6 +975,8 @@ pub fn permissions_response(granted: Value, session: bool) -> Value {
 pub const MESSAGE_KINDS: &[&str] = &[
     "initialize.params",
     "initialize.result",
+    "model/list.params",
+    "model/list.result",
     "thread/start.params",
     "thread/resume.params",
     "thread/start.result",
@@ -994,6 +1023,9 @@ pub fn validate_kind(kind: &str, value: &Value) -> Result<(), String> {
     match kind {
         "initialize.params" => accepts::<InitializeParams>(value),
         "initialize.result" => accepts::<InitializeResult>(value),
+        "model/list.params" | "model/list.result" => {
+            accepts::<std::collections::BTreeMap<String, Value>>(value)
+        },
         "thread/start.params" => accepts::<ThreadStartParams>(value),
         "thread/resume.params" => accepts::<ThreadResumeParams>(value),
         "thread/start.result" | "thread/resume.result" => accepts::<ThreadResult>(value),

@@ -8,12 +8,12 @@
 # than implicit; binaries, `mod.rs` and re-exporting `lib.rs`
 # files legitimately live there.
 #
-# 19 diagrams, 621/345 source files claimed, 3 unclaimed.
+# 19 diagrams, 627/346 source files claimed, 3 unclaimed.
 
 diagrams:
   - name: nexus-agent-contract
     file: nexus-agent-contract.mmd
-    verified: 2026-11-24
+    verified: 178456da
     covers:
       - claude-code-sdk-rs/src/agent/*.rs
       - docs/agent-contract.md
@@ -21,7 +21,7 @@ diagrams:
       - claude-code-sdk-rs/tests/agent_registry.rs
   - name: nexus-agent-providers
     file: nexus-agent-providers.mmd
-    verified: 2026-11-24
+    verified: 5d0e5c26
     covers:
       - docs/diagrams/nexus-agent-providers.mmd
       - docs/harness-consolidation-2026-10-05.md
@@ -59,6 +59,10 @@ diagrams:
       - claude-code-sdk-rs/tests/acp_registry.rs
       - claude-code-sdk-rs/tests/acp_parity.rs
       - claude-code-sdk-rs/tests/transcripts/acp/**
+      - claude-code-sdk-rs/tests/image_wire_parity.rs
+      - claude-code-sdk-rs/tests/codex_real_schema.rs
+      - claude-code-sdk-rs/tests/codex_path_boundary.rs
+      - claude-code-sdk-rs/tests/claude_health_context.rs
   - name: nexus-api-core
     file: nexus-api-core.mmd
     verified: 2026-10-02
@@ -117,7 +121,7 @@ diagrams:
       - obscura/vendor/**
   - name: nexus-sdk-client
     file: nexus-sdk-client.mmd
-    verified: 18865f7
+    verified: d3ee1e2c
     covers:
       - claude-code-sdk-rs/src/client.rs
       - claude-code-sdk-rs/src/internal_query.rs
@@ -141,9 +145,10 @@ diagrams:
       - claude-code-sdk-rs/src/bin/fake_claude.rs
   - name: nexus-sdk-transport
     file: nexus-sdk-transport.mmd
-    verified: 8373c29
+    verified: 5d0e5c26
     covers:
       - claude-code-sdk-rs/src/transport/*.rs
+      - claude-code-sdk-rs/tests/claude_path_boundary.rs
   - name: nexus-sdk-types
     file: nexus-sdk-types.mmd
     verified: 2026-10-21
@@ -160,7 +165,7 @@ diagrams:
       - claude-code-sdk-rs/src/token_tracker.rs
   - name: nexus-tools
     file: nexus-tools.mmd
-    verified: 2026-10-12
+    verified: 2026-12-04
     covers:
       - nexus-tools/src/*.rs
       - nexus-tools/src/files/*.rs

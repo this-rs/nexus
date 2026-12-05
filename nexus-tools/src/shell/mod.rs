@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use bash::BashTool;
-pub use process::EnvPolicy;
 pub(crate) use process::kill_group_now;
+pub use process::{EnvPolicy, INHERITABLE_TOOLING_ENV, InvalidInheritedVariable};
 pub use tasks::{MonitorTool, TaskStopTool};
 
 use crate::files::Scope;
