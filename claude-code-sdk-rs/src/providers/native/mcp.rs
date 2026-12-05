@@ -1215,7 +1215,7 @@ mod tests {
     #[tokio::test]
     async fn a_stdio_server_printing_an_over_long_line_fails_the_request_with_a_protocol_error() {
         // 9 MiB of `a` on one line, then silence: the line is over the 8 MiB bound.
-        let script = "head -c 9437184 /dev/zero | tr '\\000' a; echo; sleep 30";
+        let script = "head -c 9437184 /dev/zero | tr '\\000' a; echo; exec sleep 30";
         let config = McpConfig {
             connect_timeout: Duration::from_secs(20),
             ..McpConfig::default()
