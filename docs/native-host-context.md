@@ -153,10 +153,16 @@ A local **0.162.1** app-server, with empty HOME/CODEX_HOME and all network and o
 access denied, actually started two fake stdio MCP servers with their distinct PATHs. Their
 CLI-provided command/args/env_vars remained effective. A partially nested `mcp_servers` table
 instead refused startup: it replaces the transport table, so it must not be used here.
-No model turn, account or SSH connection was used. Resume without a first-turn rollout refused
-with `no rollout found`; **real resume with persisted history remains unmeasured**. Synthetic
-canaries were absent from the app-server output and inspected temporary files, which does not
-attest persistence after a real first turn.
+No model turn, account or SSH connection was used. Resume without a rollout first refused
+with `no rollout found`. A second offline measurement used stable `thread/inject_items` to
+store **one synthetic message**: the server itself created the rollout, without a model turn
+or manual history-file edits. A fresh app-server then resumed that same id and actually
+restarted both MCP servers on their **new**, distinct PATHs. Their scoped canaries/cwd and
+CLI-provided command/args/env_vars were preserved. All four fixture children exited.
+This attests **synthetic stored-history resume on 0.162.1**, not a real model conversation.
+No synthetic credential canary appeared in the output or any of the 102 inspected state
+files; the synthetic message was persisted. This is not a general all-secrets-at-rest claim,
+nor a measurement of persistence after an actual model turn.
 
 `codex_path_boundary` exercises an actual provider opening and completed turn against
 `fake_codex`: the relative-PATH shim runs once for `--version` and once for `app-server`, while a

@@ -239,7 +239,8 @@ async fn an_mcp_path_override_does_not_swap_the_harness_binary() {
 }
 
 /// The fake records delivery, not execution of MCP children. Real local 0.162.1 MCP
-/// startup was measured separately; a real resume with a persisted rollout remains unproven.
+/// startup and fresh-process resume of server-stored SYNTHETIC history were measured separately.
+/// A real model conversation, Windows and account-backed tools remain unmeasured.
 #[tokio::test]
 async fn distinct_server_paths_reach_both_open_and_resume_without_changing_cli_overrides() {
     for (resuming, method, fixture) in [

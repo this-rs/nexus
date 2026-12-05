@@ -17,7 +17,9 @@
 //! are checked against the captured stable 0.160.0/0.162.1 schemas. Dotted MCP PATH
 //! overrides were exercised on a local 0.162.1 app-server with two real fake MCP
 //! children and all networking forbidden (HOST-TOOLCHAIN); no model turn was sent.
-//! That startup measurement does not attest a real resume with a persisted rollout.
+//! A second offline measurement used stable thread/inject_items to store SYNTHETIC
+//! history, then resumed it in a fresh process with two new server PATHs. Neither
+//! measurement attests a real model conversation or an account-backed tool.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -21,7 +21,7 @@ diagrams:
       - claude-code-sdk-rs/tests/agent_registry.rs
   - name: nexus-agent-providers
     file: nexus-agent-providers.mmd
-    verified: f1ae5db6
+    verified: d573b552
     covers:
       - docs/diagrams/nexus-agent-providers.mmd
       - docs/harness-consolidation-2026-10-05.md
@@ -120,7 +120,7 @@ diagrams:
       - obscura/vendor/**
   - name: nexus-sdk-client
     file: nexus-sdk-client.mmd
-    verified: f1ae5db6
+    verified: d573b552
     covers:
       - claude-code-sdk-rs/src/client.rs
       - claude-code-sdk-rs/src/internal_query.rs
@@ -144,7 +144,7 @@ diagrams:
       - claude-code-sdk-rs/src/bin/fake_claude.rs
   - name: nexus-sdk-transport
     file: nexus-sdk-transport.mmd
-    verified: f1ae5db6
+    verified: d573b552
     covers:
       - claude-code-sdk-rs/src/transport/*.rs
       - claude-code-sdk-rs/tests/claude_path_boundary.rs
