@@ -126,16 +126,46 @@ attestation. Freezing launch coordinates is not a filesystem inode lock or a gua
 later symlink/file replacement (TOCTOU). They do not prove backend cache/restart parity, grant
 HOME/SSH access or remove the default Claude auto-discovery fallback.
 
+### Codex: the harness PATH is not an MCP server's PATH
+
 Codex freezes the resolved harness program **once**, before checking its version. The version
 process receives only the closed instance/session environment, never generated MCP credentials
-or the resolved API credential. The app-server receives its authorized MCP environment and API
-credential afterwards, but an MCP PATH override cannot select a different harness executable.
-Freezing a path is not a filesystem inode lock or a guarantee against same-user replacement.
+or the resolved API credential. The app-server receives the authorized credential variables
+afterwards. An MCP server's PATH is **not** added to that global environment: otherwise an
+unchanged `#!/usr/bin/env` shim could select a different interpreter after a successful
+preflight. The regression test reached exactly that failure before this fix.
+
+Each explicit MCP PATH instead travels as a dotted `mcp_servers.<name>.env.PATH` override in
+the `config` object of **both** `thread/start` and `thread/resume`, on the stdio pipe, never
+argv. It is omitted from that server's inherited `env_vars`. Distinct servers can therefore
+keep distinct PATHs, including an explicit empty value, without changing the harness PATH.
+Case follows the host platform: Windows `Path`/`pAtH` are PATH; Unix `path` is not. Other MCP
+credentials retain their existing environment transport; this change does not send them in
+thread config or to `--version`. An empty config is omitted, not sent as null.
+
+The stable fields and dotted-leaf merge are present in the official
+[0.130.0 protocol](https://github.com/openai/codex/blob/58573da43ab697e8b79f152c53df4b42230395a8/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
+and [config merger](https://github.com/openai/codex/blob/58573da43ab697e8b79f152c53df4b42230395a8/codex-rs/config/src/overrides.rs).
+That version was **read, not executed**; the minimum version is unchanged. The captured
+0.160.0/0.162.1 schemas check the serialized overrides offline.
+
+A local **0.162.1** app-server, with empty HOME/CODEX_HOME and all network and operator-home
+access denied, actually started two fake stdio MCP servers with their distinct PATHs. Their
+CLI-provided command/args/env_vars remained effective. A partially nested `mcp_servers` table
+instead refused startup: it replaces the transport table, so it must not be used here.
+No model turn, account or SSH connection was used. Resume without a first-turn rollout refused
+with `no rollout found`; **real resume with persisted history remains unmeasured**. Synthetic
+canaries were absent from the app-server output and inspected temporary files, which does not
+attest persistence after a real first turn.
 
 `codex_path_boundary` exercises an actual provider opening and completed turn against
 `fake_codex`: the relative-PATH shim runs once for `--version` and once for `app-server`, while a
 synthetic MCP canary is absent from the first environment and present in the second. It prints
-only variable names. These are fixtures, not a real account or a Windows attestation.
+only variable names. A separate env-shebang test checks the actual interpreter/cwd as well as
+the program and completed fake turn; the wire fixture checks two distinct server paths on
+open and resume. The fake does not execute MCP children. These are not real-account, Windows
+or installed-backend attestation. Freezing a path is not an inode lock or a guarantee against
+later same-user replacement.
 
 ```sh
 cargo test -p nexus-claude --test claude_path_boundary

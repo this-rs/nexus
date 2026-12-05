@@ -12,6 +12,12 @@
 //!
 //! Unknown fields are always ignored (a newer server may add some); a field this
 //! adapter reads is `Option` unless the adapter cannot work without it.
+//!
+//! Later measured exception: the `config` overrides of thread/start and thread/resume
+//! are checked against the captured stable 0.160.0/0.162.1 schemas. Dotted MCP PATH
+//! overrides were exercised on a local 0.162.1 app-server with two real fake MCP
+//! children and all networking forbidden (HOST-TOOLCHAIN); no model turn was sent.
+//! That startup measurement does not attest a real resume with a persisted rollout.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -260,6 +266,9 @@ pub struct ThreadStartParams {
     pub approval_policy: ApprovalPolicy,
     /// Sandbox.
     pub sandbox: SandboxMode,
+    /// Per-thread config overrides, using dotted keys (stable app-server surface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Map<String, Value>>,
     /// System prompt, `replace` mode (NOT VERIFIED: field name from memory).
     #[serde(
         default,
@@ -298,6 +307,9 @@ pub struct ThreadResumeParams {
     /// Sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxMode>,
+    /// The same scoped config overrides as a fresh thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Map<String, Value>>,
 }
 
 /// A thread, as much as the adapter reads.

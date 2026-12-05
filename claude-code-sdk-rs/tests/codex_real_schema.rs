@@ -198,12 +198,24 @@ fn every_thread_start_the_adapter_can_send_satisfies_the_real_schema() {
                 model: Some("gpt-test".into()),
                 approval_policy: approval,
                 sandbox,
+                config: Some(serde_json::Map::from_iter([(
+                    "mcp_servers.one.env.PATH".into(),
+                    json!("/server/bin"),
+                )])),
                 base_instructions: Some("Be terse.".into()),
                 developer_instructions: Some("Small diffs.".into()),
             };
             must_satisfy(
                 "ThreadStartParams.json",
-                &serde_json::to_value(params).unwrap(),
+                &serde_json::to_value(&params).unwrap(),
+            );
+            let without_config = ThreadStartParams {
+                config: None,
+                ..params
+            };
+            must_satisfy(
+                "ThreadStartParams.json",
+                &serde_json::to_value(without_config).unwrap(),
             );
         }
     }
@@ -217,10 +229,22 @@ fn thread_resume_turn_start_and_interrupt_satisfy_the_real_schema() {
         model: Some("gpt-test".into()),
         approval_policy: Some(ApprovalPolicy::OnRequest),
         sandbox: Some(SandboxMode::WorkspaceWrite),
+        config: Some(serde_json::Map::from_iter([(
+            "mcp_servers.one.env.PATH".into(),
+            json!("/server/bin"),
+        )])),
     };
     must_satisfy(
         "ThreadResumeParams.json",
-        &serde_json::to_value(resume).unwrap(),
+        &serde_json::to_value(&resume).unwrap(),
+    );
+    let without_config = ThreadResumeParams {
+        config: None,
+        ..resume
+    };
+    must_satisfy(
+        "ThreadResumeParams.json",
+        &serde_json::to_value(without_config).unwrap(),
     );
 
     for policy in [

@@ -697,8 +697,8 @@ impl CodexProvider {
         let (version_env, mut env) =
             split_launch_env(&self.instance_env(), &spec.env.set, &mcp.env);
         // FREEZE the harness binary once from instance+session env/cwd, BEFORE the version check,
-        // so `--version` and the `app-server` run the SAME program — the MCP env (which may set
-        // PATH) must not choose a different one (review of 094da84e).
+        // so `--version` and the `app-server` run the SAME program. MCP PATH is server-scoped
+        // below: it must choose neither the harness nor its env-based interpreter.
         let program = resolve_program(
             &self.config.program,
             &self.base_policy(&[]),
@@ -727,7 +727,7 @@ impl CodexProvider {
         args.push("app-server".to_owned());
         let launch = Launch {
             // The SAME frozen program the version check ran, not `config.program` re-resolved
-            // under the (possibly MCP-PATH-overridden) app env.
+            // under the credential-bearing app env.
             program,
             args,
             env_policy: self.base_policy(&spec.env.inherit),
@@ -736,7 +736,10 @@ impl CodexProvider {
         };
         let (process, inbound) = Process::spawn(&launch)?;
         let resuming = resume.is_some();
-        match self.handshake(&process, &spec, model.clone(), resume).await {
+        match self
+            .handshake(&process, &spec, model.clone(), resume, mcp.thread_config)
+            .await
+        {
             Ok(thread) => {
                 let (approval, sandbox) = session::policy_axes(spec.policy.mode);
                 let effective_model = thread.model.clone().or_else(|| model.clone());
@@ -888,6 +891,7 @@ impl CodexProvider {
         spec: &SessionSpec,
         model: Option<String>,
         resume: Option<String>,
+        config: serde_json::Map<String, serde_json::Value>,
     ) -> Result<ThreadResult, ProviderError> {
         let initialize = process
             .request(
@@ -901,6 +905,7 @@ impl CodexProvider {
         process.notify("initialized", json!({})).await?;
         let (approval, sandbox) = session::policy_axes(spec.policy.mode);
         let cwd = spec.cwd.display().to_string();
+        let config = (!config.is_empty()).then_some(config);
         let (method, params) = match resume {
             Some(thread_id) => (
                 "thread/resume",
@@ -910,6 +915,7 @@ impl CodexProvider {
                     model,
                     approval_policy: Some(approval),
                     sandbox: Some(sandbox),
+                    config,
                 }),
             ),
             None => {
@@ -927,6 +933,7 @@ impl CodexProvider {
                         model,
                         approval_policy: approval,
                         sandbox,
+                        config,
                         base_instructions: base,
                         developer_instructions: developer,
                     }),
@@ -1185,6 +1192,11 @@ pub struct McpLaunch {
     pub overrides: Vec<String>,
     /// Variables to set in the process environment (the secrets), by name.
     pub env: BTreeMap<String, String>,
+    /// Server-scoped PATH overrides, sent through the thread RPC, never argv.
+    ///
+    /// Keys must be dotted leaves: a partial nested `mcp_servers` table replaces
+    /// the CLI transport config rather than merging it (measured on 0.162.1).
+    pub thread_config: serde_json::Map<String, serde_json::Value>,
 }
 
 fn toml_string(text: &str) -> String {
@@ -1257,8 +1269,10 @@ type LaunchEnvironment = Vec<(String, String)>;
 /// Splits the launch environment of a session (HOST-TOOLCHAIN secret boundary, review of
 /// 365dfad5): the VERSION preflight gets a CLOSED minimal context — instance vars plus the
 /// session's own — so it sees the SAME PATH/cwd as the app-server but NEVER the MCP env's
-/// generated credentials. The APP-SERVER gets that PLUS the MCP env (and, later, the API
-/// secret). A token must never reach `codex --version`.
+/// generated credentials. The APP-SERVER gets that PLUS the MCP credential env (and, later,
+/// the API secret). MCP PATH is server-scoped by `mcp_launch`, not added here: an env-based
+/// harness interpreter must not change after its preflight. A token must never reach
+/// `codex --version`.
 fn split_launch_env(
     instance: &[(String, String)],
     session: &std::collections::BTreeMap<String, String>,
@@ -1290,7 +1304,9 @@ fn resolve_program(
 /// Refuses (`invalid_request`, nothing echoed): a server name that is not
 /// `[A-Za-z0-9_-]`, an `args` entry or a URL that looks like a credential, a URL
 /// with user-info, a header name that is not a token, two stdio servers giving the
-/// same variable different values. A legacy SSE server is `Unsupported { mcp_sse }`.
+/// same credential variable different values. PATH is scoped independently to each
+/// stdio server through the thread config, not the harness environment. A legacy
+/// SSE server is `Unsupported { mcp_sse }`.
 pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch, ProviderError> {
     let bad = |detail: &str| Err(ProviderError::invalid(detail));
     let mut launch = McpLaunch::default();
@@ -1324,8 +1340,7 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                         .push(format!("{}={}", key("args"), toml_array(args)));
                 }
                 if !env.is_empty() {
-                    let names: Vec<String> = env.keys().cloned().collect();
-                    for name in &names {
+                    for name in env.keys() {
                         if name.is_empty()
                             || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         {
@@ -1333,6 +1348,12 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                         }
                     }
                     for (variable, value) in env {
+                        if crate::transport::spawn::is_path_var(variable) {
+                            launch
+                                .thread_config
+                                .insert(key("env.PATH"), serde_json::Value::String(value.clone()));
+                            continue;
+                        }
                         if owners.contains_key(variable) {
                             return bad(
                                 "an MCP environment variable collides with a generated one",
@@ -1347,9 +1368,18 @@ pub fn mcp_launch(servers: &BTreeMap<String, McpServerSpec>) -> Result<McpLaunch
                             },
                         }
                     }
-                    launch
-                        .overrides
-                        .push(format!("{}={}", key("env_vars"), toml_array(&names)));
+                    let names: Vec<String> = env
+                        .keys()
+                        .filter(|name| !crate::transport::spawn::is_path_var(name))
+                        .cloned()
+                        .collect();
+                    if !names.is_empty() {
+                        launch.overrides.push(format!(
+                            "{}={}",
+                            key("env_vars"),
+                            toml_array(&names)
+                        ));
+                    }
                 }
             },
             McpServerSpec::Http { url, headers } => {
@@ -1734,6 +1764,86 @@ mod tests {
         assert_eq!(parse_version("codex"), None);
         assert_eq!(parse_version("1.2"), None);
         assert!(parse_version("codex-cli 0.38.0") < parse_version(MIN_APP_SERVER_VERSION));
+    }
+
+    #[test]
+    fn mcp_paths_are_scoped_per_server_not_added_to_the_harness_or_argv() {
+        let path_name = if cfg!(windows) { "Path" } else { "PATH" };
+        let servers = [
+            ("one", "/server-one/bin"),
+            ("two", "/server-two/bin"),
+            ("empty", ""),
+        ]
+        .into_iter()
+        .map(|(name, path)| {
+            (
+                name.to_owned(),
+                McpServerSpec::Stdio {
+                    command: "server-helper".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env: BTreeMap::from([
+                        (path_name.to_owned(), path.to_owned()),
+                        ("MCP_CANARY".to_owned(), "invented-token".to_owned()),
+                    ]),
+                },
+            )
+        })
+        .collect();
+        let launch = mcp_launch(&servers).unwrap();
+        assert_eq!(
+            launch.thread_config,
+            serde_json::Map::from_iter([
+                ("mcp_servers.one.env.PATH".into(), json!("/server-one/bin")),
+                ("mcp_servers.two.env.PATH".into(), json!("/server-two/bin")),
+                ("mcp_servers.empty.env.PATH".into(), json!("")),
+            ]),
+        );
+        assert!(
+            !launch
+                .env
+                .keys()
+                .any(|name| crate::transport::spawn::is_path_var(name))
+        );
+        assert_eq!(launch.env["MCP_CANARY"], "invented-token");
+        let argv = launch.overrides.join("\n");
+        assert!(!argv.contains("/server-one/bin"));
+        assert!(!argv.contains("/server-two/bin"));
+        assert!(!argv.contains("invented-token"));
+        for server in ["one", "two", "empty"] {
+            assert!(argv.contains(&format!("mcp_servers.{server}.env_vars=[\"MCP_CANARY\"]")));
+            assert!(argv.contains(&format!("mcp_servers.{server}.command=\"server-helper\"")));
+        }
+    }
+
+    #[test]
+    fn mcp_path_matching_uses_the_host_platform_case_rules() {
+        let servers = BTreeMap::from([(
+            "one".to_owned(),
+            McpServerSpec::Stdio {
+                command: "server-helper".to_owned(),
+                args: Vec::new(),
+                env: ["PATH", "Path", "pAtH", "path"]
+                    .into_iter()
+                    .map(|name| (name.to_owned(), "same-value".to_owned()))
+                    .collect(),
+            },
+        )]);
+        let launch = mcp_launch(&servers).unwrap();
+        assert_eq!(launch.thread_config.len(), 1);
+        assert_eq!(
+            launch.thread_config["mcp_servers.one.env.PATH"],
+            "same-value"
+        );
+        assert!(!launch.env.contains_key("PATH"));
+        if cfg!(windows) {
+            assert!(launch.env.is_empty());
+            assert!(!launch.overrides.iter().any(|arg| arg.contains("env_vars")));
+        } else {
+            assert_eq!(launch.env.len(), 3);
+            for name in ["Path", "pAtH", "path"] {
+                assert_eq!(launch.env[name], "same-value");
+            }
+        }
     }
 
     #[test]

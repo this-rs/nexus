@@ -253,7 +253,7 @@ fn apply_env_policy_with_path<I>(
 /// comparison missed it there, so the allowlist copied `Path` verbatim and the fallback
 /// added an empty `PATH` — the same variable twice, which is how the child ended up
 /// without a usable PATH.
-fn is_path_var(name: &str) -> bool {
+pub(crate) fn is_path_var(name: &str) -> bool {
     if cfg!(windows) {
         name.eq_ignore_ascii_case("PATH")
     } else {
