@@ -1,0 +1,50 @@
+{
+  "case": "v1_control",
+  "thread_opened": true,
+  "effective_features": {
+    "code_mode_host": true,
+    "multi_agent": true,
+    "multi_agent_v2": false
+  },
+  "mcp_called": true,
+  "turn_started": true,
+  "requests": 5,
+  "spawn_injections": 1,
+  "spawn_agent_offered": true,
+  "requested_control": false,
+  "model_mode": "v1",
+  "tool_outputs": [
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-b9b8-7ab0-9547-028a2b3fc599",
+      "call_id": "call_offline_spawn",
+      "output": "{\"agent_id\":\"01a2603d-b9b0-75e2-b271-d95478abccb0\",\"nickname\":\"Russell\"}"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-b9b8-7ab0-9547-028a2b3fc599",
+      "call_id": "call_offline_spawn",
+      "output": "{\"agent_id\":\"01a2603d-b9b0-75e2-b271-d95478abccb0\",\"nickname\":\"Russell\"}"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-b9bf-7b11-bc4a-e2ef44370001",
+      "call_id": "call_offline_list",
+      "output": "unsupported call: collaborationlist_agents"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-b9b8-7ab0-9547-028a2b3fc599",
+      "call_id": "call_offline_spawn",
+      "output": "{\"agent_id\":\"01a2603d-b9b0-75e2-b271-d95478abccb0\",\"nickname\":\"Russell\"}"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-b9bf-7b11-bc4a-e2ef44370001",
+      "call_id": "call_offline_list",
+      "output": "unsupported call: collaborationlist_agents"
+    }
+  ],
+  "thread_started_notifications": 1,
+  "process_exited": true
+}

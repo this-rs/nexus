@@ -1,0 +1,38 @@
+{
+  "case": "v2_control",
+  "thread_opened": true,
+  "effective_features": {
+    "code_mode_host": true,
+    "multi_agent": true,
+    "multi_agent_v2": false
+  },
+  "mcp_called": true,
+  "turn_started": true,
+  "requests": 4,
+  "spawn_injections": 1,
+  "spawn_agent_offered": true,
+  "requested_control": false,
+  "model_mode": "v2",
+  "tool_outputs": [
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-c506-7c31-a13b-95bfec1b1711",
+      "call_id": "call_offline_spawn",
+      "output": "{\"task_name\":\"/root/offline_child\"}"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-c506-7c31-a13b-95bfec1b1711",
+      "call_id": "call_offline_spawn",
+      "output": "{\"task_name\":\"/root/offline_child\"}"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a2603d-c50d-70f3-9c77-99cf66ea3fa3",
+      "call_id": "call_offline_list",
+      "output": "{\"agents\":[{\"agent_name\":\"/root\",\"agent_status\":\"running\"},{\"agent_name\":\"/root/offline_child\",\"agent_status\":\"running\"}]}"
+    }
+  ],
+  "thread_started_notifications": 1,
+  "process_exited": true
+}

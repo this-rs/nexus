@@ -105,6 +105,23 @@ pub fn policy_axes(mode: PolicyMode) -> (ApprovalPolicy, SandboxMode) {
     }
 }
 
+/// A filesystem ceiling independent of the approval policy. In particular Trust
+/// still answers MCP approvals through the host instead of sending `never`.
+pub(crate) fn policy_axes_with_read_only(
+    mode: PolicyMode,
+    read_only: bool,
+) -> (ApprovalPolicy, SandboxMode) {
+    let (approval, sandbox) = policy_axes(mode);
+    (
+        approval,
+        if read_only {
+            SandboxMode::ReadOnly
+        } else {
+            sandbox
+        },
+    )
+}
+
 #[cfg(test)]
 mod policy_axes_tests {
     use super::*;
@@ -235,6 +252,8 @@ pub(crate) struct Core {
     extra_dirs: Vec<String>,
     turn_timeout_ms: Option<u64>,
     ceiling: Option<ToolPolicy>,
+    /// Frozen filesystem ceiling; a live policy-mode change cannot lift it.
+    read_only: bool,
     /// The host's hooks at the boundaries this adapter composes itself
     /// (`session_start`, `user_prompt_submit`, `notification`); `None` when the host
     /// gave none or when this provider serves none of those points.
@@ -260,6 +279,7 @@ pub(crate) struct CoreParts {
     pub(crate) extra_dirs: Vec<String>,
     pub(crate) limits: SessionLimits,
     pub(crate) ceiling: Option<ToolPolicy>,
+    pub(crate) read_only: bool,
     pub(crate) policy: ToolPolicy,
     pub(crate) model: Option<String>,
     pub(crate) deltas: bool,
@@ -313,6 +333,7 @@ impl Core {
             extra_dirs: parts.extra_dirs,
             turn_timeout_ms: parts.limits.turn_timeout_ms,
             ceiling: parts.ceiling,
+            read_only: parts.read_only,
             hooks: parts.hooks,
             hook_timeout: HOOK_TIMEOUT,
             state: Mutex::new(state),
@@ -619,7 +640,13 @@ impl Core {
             self.notice("mcp_elicitation_declined", json!({ "server": server }));
             return;
         };
-        let decision = {
+        // A native approval can execute outside the turn's sandbox or grant a
+        // broader permission profile. The frozen read-only ceiling therefore
+        // vetoes every native request, even under Trust. MCP elicitations keep
+        // the host's separate tool profile/policy (including read approvals).
+        let decision = if self.read_only && !matches!(&request, ServerRequest::Elicitation(_)) {
+            PolicyDecision::Deny
+        } else {
             let state = self.lock();
             state.policy.decide(&ask.tool, Some(&ask.arg), ask.category)
         };
@@ -698,7 +725,7 @@ impl Core {
     }
 
     fn turn_params(&self, state: &State, input: &TurnInput) -> TurnStartParams {
-        let (approval, sandbox) = policy_axes(state.policy.mode);
+        let (approval, sandbox) = policy_axes_with_read_only(state.policy.mode, self.read_only);
         let sandbox_policy = match sandbox {
             SandboxMode::ReadOnly => SandboxPolicy::ReadOnly,
             // INVARIANT — these are EFFECTIVE paths, resolved once at the opening
