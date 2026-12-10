@@ -760,6 +760,10 @@ async fn malformed_codex_controls_refuse_before_process_or_credential_access() {
         json!({"disable_native_subagents":null}),
         json!({"read_only":1}),
         json!({"read_only":CANARY}),
+        // A misspelt key must not open a session with the control silently OFF.
+        json!({"readonly":true}),
+        json!({"readOnly":true}),
+        json!({"read_only":true,"disable_native_subagent":true}),
     ] {
         let staging = Staging::new();
         let reads = Arc::new(AtomicU32::new(0));

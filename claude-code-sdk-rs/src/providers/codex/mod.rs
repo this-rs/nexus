@@ -206,6 +206,9 @@ struct SessionControls {
 }
 
 impl SessionControls {
+    /// The only keys of `extensions["codex"]`; anything else is refused.
+    const KNOWN_KEYS: [&'static str; 2] = ["disable_native_subagents", "read_only"];
+
     fn from_spec(spec: &SessionSpec) -> Result<Self, ProviderError> {
         let Some(extension) = spec.extension("codex") else {
             return Ok(Self::default());
@@ -213,6 +216,17 @@ impl SessionControls {
         let object = extension.as_object().ok_or_else(|| {
             ProviderError::invalid("SessionSpec codex extension must be an object")
         })?;
+        // A key this adapter does not read is a typo on the host's side (`readonly`,
+        // `readOnly`): refused, never silently a session with the control OFF.
+        if let Some(unknown) = object
+            .keys()
+            .find(|key| !Self::KNOWN_KEYS.contains(&key.as_str()))
+        {
+            return Err(ProviderError::invalid(format!(
+                "SessionSpec codex.{unknown} is not a session control (known: {})",
+                Self::KNOWN_KEYS.join(", ")
+            )));
+        }
         let boolean = |key: &str| match object.get(key) {
             None => Ok(false),
             Some(value) => value.as_bool().ok_or_else(|| {

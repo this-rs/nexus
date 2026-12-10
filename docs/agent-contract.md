@@ -141,8 +141,8 @@ pub struct SessionSpec {
   posées explicitement (p. ex. `PATH` enrichi). Une liste blanche seule ne suffit pas (C10).
 - **Contrôles de session Codex** : `extensions["codex"]` accepte
   `{"disable_native_subagents": true, "read_only": true}` (deux booléens indépendants).
-  Absent ou `false` : lancement inchangé. Type invalide : `invalid_request` avant processus
-  et lecture d'identifiant. `disable_native_subagents` exige Codex ≥ **0.174.0** ; sinon
+  Absent ou `false` : lancement inchangé. Type invalide, ou clé inconnue (`readonly`,
+  `readOnly`…) : `invalid_request` avant processus et lecture d'identifiant. `disable_native_subagents` exige Codex ≥ **0.174.0** ; sinon
   `Unsupported { disable_native_subagents }`, jamais un repli silencieux. Il ajoute au seul
   lancement `agents.enabled=false` (V1) et
   `features.multi_agent_v2.disable_native_tools=true` (V2/V3), sans retirer MCP ni écrire
