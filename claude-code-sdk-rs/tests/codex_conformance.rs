@@ -24,7 +24,9 @@ use nexus_claude::agent::{
     SessionStartInfo, StopReason, SubagentSupport, ToolPolicy, TurnInput,
 };
 use nexus_claude::providers::codex::wire;
-use nexus_claude::providers::codex::{CodexConfig, CodexProvider, MIN_APP_SERVER_VERSION};
+use nexus_claude::providers::codex::{
+    CodexConfig, CodexProvider, MIN_APP_SERVER_VERSION, MIN_NATIVE_SUBAGENT_CONTROL_VERSION,
+};
 use nexus_claude::testkit::conformance::{
     ConformanceTarget, Prepared, Scenario, ScenarioOutcome, run_all,
 };
@@ -622,6 +624,385 @@ async fn the_session_cannot_override_the_instances_home_or_key() {
 // ---------------------------------------------------------------------------
 
 struct CanaryVault;
+
+struct CountCredentialReads(Arc<AtomicU32>);
+
+#[async_trait]
+impl CredentialResolver for CountCredentialReads {
+    async fn resolve(
+        &self,
+        _instance: &str,
+        _reference: &CredentialRef,
+    ) -> Result<Option<Secret>, ProviderError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::protocol("unexpected credential resolution"))
+    }
+}
+
+fn codex_controls(spec: &mut SessionSpec, controls: Value) {
+    spec.extensions.insert("codex".to_owned(), controls);
+}
+
+#[tokio::test]
+async fn native_subagent_control_reaches_open_and_resume_without_changing_mcp() {
+    for resuming in [false, true] {
+        let staging = Staging::new();
+        let mut cfg = config(&staging.home());
+        cfg.env_set.insert(
+            "FAKE_CODEX_VERSION".to_owned(),
+            MIN_NATIVE_SUBAGENT_CONTROL_VERSION.to_owned(),
+        );
+        cfg.credential = CredentialRef::Vault("codex-key".to_owned());
+        let provider = CodexProvider::with_resolver(cfg, Arc::new(CanaryVault));
+        let mut spec = staging.spec(if resuming { "reprise" } else { "plain" });
+        codex_controls(&mut spec, json!({"disable_native_subagents": true}));
+        spec.env
+            .set
+            .insert("FAKE_CODEX_CANARY".into(), CANARY.into());
+        spec.mcp_servers.insert(
+            "keep".into(),
+            McpServerSpec::Stdio {
+                command: "fake-mcp".into(),
+                args: vec!["--stdio".into()],
+                env: BTreeMap::from([
+                    ("PATH".into(), "/isolated/mcp/bin".into()),
+                    ("NEXUS_TEST_MCP_TOKEN".into(), "fixture-mcp-value".into()),
+                ]),
+            },
+        );
+        let session = if resuming {
+            provider
+                .resume(
+                    spec,
+                    ResumeToken::new(ProviderKind::Codex, 1, json!({"thread_id":"thr_prev"})),
+                )
+                .await
+        } else {
+            provider.open(spec).await
+        }
+        .expect("a qualified CLI opens with host controls");
+        let events = turn(&*session).await;
+        session.close().await.unwrap();
+        let start = staging.start();
+        let argv = start["argv"].as_array().unwrap();
+        for expected in [
+            "agents.enabled=false",
+            "features.multi_agent_v2.disable_native_tools=true",
+        ] {
+            assert_eq!(
+                argv.iter()
+                    .filter(|arg| arg.as_str() == Some(expected))
+                    .count(),
+                1,
+                "the measured override is passed exactly once"
+            );
+        }
+        let argv_text = argv
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(argv_text.contains("mcp_servers.keep.command="));
+        assert!(!argv_text.contains(CANARY));
+        assert!(!argv_text.contains("fixture-mcp-value"));
+        assert!(!argv_text.contains("/isolated/mcp/bin"));
+        assert_eq!(start["canary_in_argv"], false);
+        let method = if resuming {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        assert_eq!(
+            staging.requests(method)[0]["params"]["config"]["mcp_servers.keep.env.PATH"],
+            "/isolated/mcp/bin",
+            "the server-scoped PATH still travels on stdin"
+        );
+        assert!(!format!("{events:?}").contains(CANARY));
+        assert!(
+            !staging
+                .recorded()
+                .iter()
+                .any(|entry| entry["canary"] == true)
+        );
+    }
+}
+
+#[tokio::test]
+async fn absent_or_false_session_controls_leave_old_codex_launches_unchanged() {
+    for controls in [
+        None,
+        Some(json!({"disable_native_subagents":false,"read_only":false})),
+    ] {
+        let staging = Staging::new();
+        let mut spec = staging.spec("plain");
+        if let Some(controls) = controls {
+            codex_controls(&mut spec, controls);
+        }
+        // fake_codex's default is the old general floor, not the takeover floor.
+        let session = staging.provider().open(spec).await.unwrap();
+        turn(&*session).await;
+        session.close().await.unwrap();
+        let argv = staging.start()["argv"].to_string();
+        assert!(!argv.contains("agents.enabled"));
+        assert!(!argv.contains("disable_native_tools"));
+        assert_eq!(
+            staging.requests("thread/start")[0]["params"]["sandbox"],
+            "workspace-write"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_codex_controls_refuse_before_process_or_credential_access() {
+    for controls in [
+        json!(CANARY),
+        json!({"disable_native_subagents":CANARY}),
+        json!({"disable_native_subagents":null}),
+        json!({"read_only":1}),
+        json!({"read_only":CANARY}),
+    ] {
+        let staging = Staging::new();
+        let reads = Arc::new(AtomicU32::new(0));
+        let mut cfg = config(&staging.home());
+        cfg.program = PathBuf::from("/nonexistent/codex-must-not-start");
+        cfg.credential = CredentialRef::Vault("codex-key".into());
+        let provider =
+            CodexProvider::with_resolver(cfg, Arc::new(CountCredentialReads(reads.clone())));
+        let mut spec = staging.spec("plain");
+        codex_controls(&mut spec, controls);
+        for resuming in [false, true] {
+            let result = if resuming {
+                provider
+                    .resume(
+                        spec.clone(),
+                        ResumeToken::new(ProviderKind::Codex, 1, json!({"thread_id":"t"})),
+                    )
+                    .await
+            } else {
+                provider.open(spec.clone()).await
+            };
+            let error = result.err().expect("a malformed control is refused");
+            assert_eq!(error.kind(), "invalid_request");
+            assert!(!format!("{error:?}").contains(CANARY));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            assert!(staging.recorded().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_subagent_control_refuses_an_unqualified_version_before_credentials() {
+    let staging = Staging::new();
+    let reads = Arc::new(AtomicU32::new(0));
+    let mut cfg = config(&staging.home());
+    cfg.env_set
+        .insert("FAKE_CODEX_VERSION".into(), "0.173.9".into());
+    cfg.credential = CredentialRef::Vault("codex-key".into());
+    let provider = CodexProvider::with_resolver(cfg, Arc::new(CountCredentialReads(reads.clone())));
+    let mut spec = staging.spec("plain");
+    codex_controls(&mut spec, json!({"disable_native_subagents":true}));
+    for resuming in [false, true] {
+        let result = if resuming {
+            provider
+                .resume(
+                    spec.clone(),
+                    ResumeToken::new(ProviderKind::Codex, 1, json!({"thread_id":"t"})),
+                )
+                .await
+        } else {
+            provider.open(spec.clone()).await
+        };
+        assert_eq!(
+            result.err().unwrap(),
+            ProviderError::unsupported("disable_native_subagents")
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert!(staging.recorded().is_empty(), "no app-server was launched");
+    assert!(!staging.home().exists(), "no persistent home was created");
+}
+
+#[tokio::test]
+async fn read_only_is_a_filesystem_ceiling_at_open_resume_and_after_a_policy_change() {
+    for resuming in [false, true] {
+        let staging = Staging::new();
+        let mut spec = staging.spec(if resuming { "reprise" } else { "plain" });
+        spec.policy = ToolPolicy::new(PolicyMode::AutoEdits);
+        codex_controls(&mut spec, json!({"read_only":true}));
+        let provider = staging.provider();
+        let session = if resuming {
+            provider
+                .resume(
+                    spec,
+                    ResumeToken::new(ProviderKind::Codex, 1, json!({"thread_id":"thr_prev"})),
+                )
+                .await
+        } else {
+            provider.open(spec).await
+        }
+        .unwrap();
+        session
+            .set_policy_mode(PolicyMode::Trust, None)
+            .await
+            .unwrap();
+        turn(&*session).await;
+        session.close().await.unwrap();
+        let method = if resuming {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let params = &staging.requests(method)[0]["params"];
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        let params = &staging.requests("turn/start")[0]["params"];
+        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+        assert_eq!(params["approvalPolicy"], "on-request");
+    }
+}
+
+#[tokio::test]
+async fn read_only_does_not_replace_trust_with_plan_or_block_mcp_read_approvals() {
+    let staging = Staging::new();
+    let script_dir = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read_to_string(transcript("permission_accordee")).unwrap();
+    let fixture = fixture.replace("write", "read");
+    let script = staged_transcript(script_dir.path(), "read_only_mcp.jsonl", &[&fixture]);
+    let mut spec = staging.spec("plain");
+    spec.env
+        .set
+        .insert("FAKE_CODEX_TRANSCRIPT".into(), script.display().to_string());
+    spec.policy = ToolPolicy::new(PolicyMode::Trust);
+    codex_controls(&mut spec, json!({"read_only":true}));
+    let session = staging.provider().open(spec).await.unwrap();
+    let events = turn(&*session).await;
+    session.close().await.unwrap();
+    assert!(matches!(
+        done(&events),
+        AgentEvent::Done {
+            stop_reason: StopReason::Completed,
+            ..
+        }
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PermissionAsk { .. }))
+    );
+    assert_eq!(
+        staging.responses(),
+        [r#"{"id":"srv_7","result":{"action":"accept","content":null}}"#]
+    );
+    assert_eq!(
+        staging.requests("turn/start")[0]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+/// A native approval may bypass the filesystem sandbox. A read-only session
+/// must refuse it before Trust can grant it, without asking a person to lift
+/// that ceiling. The non-read-only witness retains normal Trust behavior.
+async fn assert_read_only_vetoes_native_approval(
+    method: &str,
+    params: Value,
+    allowed: Value,
+    denied: Value,
+) {
+    for read_only in [false, true] {
+        let staging = Staging::new();
+        let script_dir = tempfile::tempdir().unwrap();
+        let expected = if read_only { &denied } else { &allowed };
+        let request = json!({
+            "op":"server_request", "id":"native_ceiling", "method":method, "params":params,
+        })
+        .to_string();
+        let answer = json!({
+            "op":"await_response", "id":"native_ceiling", "expect":expected,
+        })
+        .to_string();
+        let script = staged_transcript(
+            script_dir.path(),
+            "native_read_only.jsonl",
+            &[
+                r#"{"op":"include","file":"prelude.jsonl"}"#,
+                r#"{"op":"include","file":"turn1_start.jsonl"}"#,
+                &request,
+                &answer,
+                r#"{"op":"include","file":"turn1_end.jsonl"}"#,
+            ],
+        );
+        let mut spec = staging.spec("plain");
+        spec.env
+            .set
+            .insert("FAKE_CODEX_TRANSCRIPT".into(), script.display().to_string());
+        spec.policy = ToolPolicy::new(PolicyMode::Trust);
+        codex_controls(&mut spec, json!({"read_only":read_only}));
+        let session = staging.provider().open(spec).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(10), turn(&*session))
+            .await
+            .expect("a native approval is answered without a permission prompt");
+        session.close().await.unwrap();
+        assert!(matches!(
+            done(&events),
+            AgentEvent::Done {
+                stop_reason: StopReason::Completed,
+                ..
+            }
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::PermissionAsk { .. }))
+        );
+        let responses: Vec<Value> = staging
+            .responses()
+            .iter()
+            .map(|response| serde_json::from_str(response).unwrap())
+            .collect();
+        assert_eq!(
+            responses,
+            [json!({"id":"native_ceiling", "result":expected})],
+            "read_only={read_only}, method={method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_only_vetoes_native_command_approval_even_under_trust() {
+    assert_read_only_vetoes_native_approval(
+        "item/commandExecution/requestApproval",
+        json!({
+            "itemId":"cmd_ceiling", "command":"touch /work/not-allowed", "cwd":"/work",
+            "reason":"write outside the sandbox", "availableDecisions":["accept","decline"],
+        }),
+        json!({"decision":"accept"}),
+        json!({"decision":"decline"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn read_only_vetoes_native_file_change_approval_even_under_trust() {
+    assert_read_only_vetoes_native_approval(
+        "item/fileChange/requestApproval",
+        json!({"itemId":"edit_ceiling", "reason":"write outside the sandbox"}),
+        json!({"decision":"accept"}),
+        json!({"decision":"decline"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn read_only_vetoes_native_permission_grants_even_under_trust() {
+    let permissions = json!({"fileSystem":{"write":["/work"]}, "network":{"enabled":true}});
+    assert_read_only_vetoes_native_approval(
+        "item/permissions/requestApproval",
+        json!({"itemId":"permissions_ceiling", "permissions":permissions}),
+        json!({"permissions":permissions}),
+        json!({"permissions":{}}),
+    )
+    .await;
+}
 
 #[async_trait]
 impl CredentialResolver for CanaryVault {

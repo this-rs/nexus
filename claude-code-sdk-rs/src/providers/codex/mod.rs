@@ -104,6 +104,18 @@
 //!
 //! # Limits and policy
 //!
+//! The session-local `extensions["codex"]` object accepts two booleans. Missing
+//! or `false` leaves the launch unchanged; malformed values are `invalid_request`
+//! before a process or credential lookup:
+//! - `disable_native_subagents`: Codex >= 0.174.0 only, else typed
+//!   `Unsupported { disable_native_subagents }`. Adds `agents.enabled=false`
+//!   (V1) and `features.multi_agent_v2.disable_native_tools=true` (V2/V3), never
+//!   the ineffective old feature booleans. MCP is kept so the host can supply
+//!   its own delegation tool. The host chooses when takeover is appropriate.
+//! - `read_only`: a filesystem ceiling at open, resume and every turn, independent
+//!   of the approval mode. It never rewrites Trust into PlanOnly or approval
+//!   `never`; the host's read-only MCP profile must still restrict remote mutations.
+//!
 //! `limits.turn_timeout_ms` is honoured (`done { error: timeout }`). The other
 //! limits (`max_turns`, `max_tokens`, `max_cost_usd`, `max_tool_iterations`) have no
 //! counterpart in Codex and are refused (`Unsupported { limits }`). The `allow` and
@@ -181,6 +193,38 @@ use wire::{
 /// installed — has no `app-server` at all. Raise it when a real session shows a
 /// later floor.
 pub const MIN_APP_SERVER_VERSION: &str = "0.130.0";
+
+/// Oldest Codex qualified for host takeover of its native sub-agent tools.
+/// The general app-server floor stays unchanged for sessions that request no takeover.
+pub const MIN_NATIVE_SUBAGENT_CONTROL_VERSION: &str = "0.174.0";
+
+/// Session-local controls: never written to the user's Codex configuration.
+#[derive(Clone, Copy, Default)]
+struct SessionControls {
+    disable_native_subagents: bool,
+    read_only: bool,
+}
+
+impl SessionControls {
+    fn from_spec(spec: &SessionSpec) -> Result<Self, ProviderError> {
+        let Some(extension) = spec.extension("codex") else {
+            return Ok(Self::default());
+        };
+        let object = extension.as_object().ok_or_else(|| {
+            ProviderError::invalid("SessionSpec codex extension must be an object")
+        })?;
+        let boolean = |key: &str| match object.get(key) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                ProviderError::invalid(format!("SessionSpec codex.{key} must be a boolean"))
+            }),
+        };
+        Ok(Self {
+            disable_native_subagents: boolean("disable_native_subagents")?,
+            read_only: boolean("read_only")?,
+        })
+    }
+}
 
 /// Environment variable naming the Codex home of a process.
 pub const CODEX_HOME_ENV: &str = "CODEX_HOME";
@@ -659,6 +703,7 @@ impl CodexProvider {
     ) -> Result<Arc<dyn AgentSession>, ProviderError> {
         // Refusals that need nothing from the disk, the network or a process.
         spec.validate()?;
+        let controls = SessionControls::from_spec(&spec)?;
         if spec.max_turns.is_some()
             || spec.limits.max_tokens.is_some()
             || spec.limits.max_cost_usd.is_some()
@@ -705,8 +750,14 @@ impl CodexProvider {
             &version_env,
             &spec.cwd,
         );
-        self.checked_version(&program, &version_env, &spec.cwd)
+        let version = self
+            .checked_version(&program, &version_env, &spec.cwd)
             .await?;
+        if controls.disable_native_subagents
+            && parse_version(&version) < parse_version(MIN_NATIVE_SUBAGENT_CONTROL_VERSION)
+        {
+            return Err(ProviderError::unsupported("disable_native_subagents"));
+        }
         let model = spec
             .model
             .clone()
@@ -720,6 +771,18 @@ impl CodexProvider {
             env.push((CODEX_API_KEY_ENV.to_owned(), secret.expose().to_owned()));
         }
         let mut args = Vec::new();
+        if controls.disable_native_subagents {
+            // Both branches were measured on 0.174.0: agents.enabled holds V1,
+            // disable_native_tools holds V2/V3 even when model metadata enables
+            // that runtime independently of the old feature booleans. MCP is untouched.
+            for override_ in [
+                "agents.enabled=false",
+                "features.multi_agent_v2.disable_native_tools=true",
+            ] {
+                args.push("-c".to_owned());
+                args.push(override_.to_owned());
+            }
+        }
         for override_ in &mcp.overrides {
             args.push("-c".to_owned());
             args.push(override_.clone());
@@ -737,11 +800,19 @@ impl CodexProvider {
         let (process, inbound) = Process::spawn(&launch)?;
         let resuming = resume.is_some();
         match self
-            .handshake(&process, &spec, model.clone(), resume, mcp.thread_config)
+            .handshake(
+                &process,
+                &spec,
+                model.clone(),
+                resume,
+                mcp.thread_config,
+                controls.read_only,
+            )
             .await
         {
             Ok(thread) => {
-                let (approval, sandbox) = session::policy_axes(spec.policy.mode);
+                let (approval, sandbox) =
+                    session::policy_axes_with_read_only(spec.policy.mode, controls.read_only);
                 let effective_model = thread.model.clone().or_else(|| model.clone());
                 // The frozen snapshot comes first: the hook notice below reads which
                 // points this provider serves, so it cannot be built before it. The
@@ -866,6 +937,7 @@ impl CodexProvider {
                             .collect(),
                         limits: spec.limits,
                         ceiling: spec.policy_ceiling.clone(),
+                        read_only: controls.read_only,
                         policy: spec.policy.clone(),
                         model: effective_model,
                         deltas: spec.deltas,
@@ -892,6 +964,7 @@ impl CodexProvider {
         model: Option<String>,
         resume: Option<String>,
         config: serde_json::Map<String, serde_json::Value>,
+        read_only: bool,
     ) -> Result<ThreadResult, ProviderError> {
         let initialize = process
             .request(
@@ -903,7 +976,7 @@ impl CodexProvider {
         serde_json::from_value::<InitializeResult>(initialize)
             .map_err(|_| ProviderError::protocol("malformed `initialize` result"))?;
         process.notify("initialized", json!({})).await?;
-        let (approval, sandbox) = session::policy_axes(spec.policy.mode);
+        let (approval, sandbox) = session::policy_axes_with_read_only(spec.policy.mode, read_only);
         let cwd = spec.cwd.display().to_string();
         let config = (!config.is_empty()).then_some(config);
         let (method, params) = match resume {

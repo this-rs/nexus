@@ -1,0 +1,40 @@
+{
+  "case": "v1_persisted_resume",
+  "thread_opened": true,
+  "seed_completed": true,
+  "resumed": true,
+  "effective_features": {
+    "code_mode_host": true,
+    "multi_agent": true,
+    "multi_agent_v2": false
+  },
+  "mcp_called": true,
+  "turn_started": true,
+  "requests": 3,
+  "spawn_injections": 1,
+  "spawn_agent_offered": false,
+  "requested_control": true,
+  "model_mode": "v1",
+  "tool_outputs": [
+    {
+      "type": "function_call_output",
+      "id": "fco_01a26041-a38c-72a0-9b41-483c0ee1b62a",
+      "call_id": "call_offline_spawn",
+      "output": "unsupported call: multi_agent_v1spawn_agent"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a26041-a38c-72a0-9b41-483c0ee1b62a",
+      "call_id": "call_offline_spawn",
+      "output": "unsupported call: multi_agent_v1spawn_agent"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_01a26041-a390-7cb3-ac9a-38855ef34b47",
+      "call_id": "call_offline_list",
+      "output": "unsupported call: collaborationlist_agents"
+    }
+  ],
+  "thread_started_notifications": 1,
+  "process_exited": true
+}

@@ -139,6 +139,24 @@ pub struct SessionSpec {
   `<redacted:N>` et elles ne voyagent jamais sur argv (§11).
 - `EnvSpec.inherit` : noms **ajoutés** à la liste blanche de base (§11) ; `EnvSpec.set` : variables
   posées explicitement (p. ex. `PATH` enrichi). Une liste blanche seule ne suffit pas (C10).
+- **Contrôles de session Codex** : `extensions["codex"]` accepte
+  `{"disable_native_subagents": true, "read_only": true}` (deux booléens indépendants).
+  Absent ou `false` : lancement inchangé. Type invalide : `invalid_request` avant processus
+  et lecture d'identifiant. `disable_native_subagents` exige Codex ≥ **0.174.0** ; sinon
+  `Unsupported { disable_native_subagents }`, jamais un repli silencieux. Il ajoute au seul
+  lancement `agents.enabled=false` (V1) et
+  `features.multi_agent_v2.disable_native_tools=true` (V2/V3), sans retirer MCP ni écrire
+  les réglages de la personne. Les anciens booléens `multi_agent=false` / `multi_agent_v2=false`
+  et `agents.max_depth=0` ne suffisaient pas sur le modèle V2 mesuré.
+  `read_only` impose le sandbox `read-only` à `thread/start` / `thread/resume`, puis `readOnly`
+  à chaque `turn/start`, même après un changement de mode. Il refuse aussi toute approbation
+  native (commande, édition, élargissement de permissions), **avant** la politique, même en
+  `Trust` : une approbation ne peut pas relever ce plafond. Il ne modifie **ni le mode
+  d'approbation ni la politique MCP** : le profil MCP de l'hôte reste responsable d'interdire
+  les mutations distantes. Ce contrôle seul conserve le plancher général du CLI (0.130.0).
+  Les tests `codex_conformance` exercent le câblage factice ; les mesures offline 0.174.0
+  conservées dans `tests/transcripts/codex/0.174.0/native-control/` distinguent ce fait
+  d'une collaboration réelle entre providers ou d'un gain cognitif, non établis ici.
 - `cwd` / `extra_dirs` : **chemins effectifs** (HOST-ROOTS). Un adaptateur qui construit une
   description de bac à sable (Codex : `thread/start.cwd`, `turn/start.sandboxPolicy.writableRoots`)
   résout les racines avant de l'écrire (`agent::roots`) : un alias ne décrit aucun chemin que les
