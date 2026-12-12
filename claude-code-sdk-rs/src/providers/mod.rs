@@ -38,9 +38,11 @@ pub(crate) mod lines {
     /// model message fits; a flood does not).
     pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-    /// Bytes kept from the start of a line that passed the bound: enough to read the
-    /// `id` of a JSON-RPC answer written id-first (`{"id":2,"result":…`, as Codex
-    /// writes it), never its content.
+    /// Raw bytes kept from the start of a line that passed the bound: enough to read the
+    /// `id` and the `result`/`error` key of a JSON-RPC answer written id-first
+    /// (`{"id":2,"result":…`, as Codex writes it), never its content. The `head` text
+    /// is that prefix decoded lossily: a prefix cut inside a multi-byte character may
+    /// decode a little longer than this count, never from more raw bytes.
     pub(crate) const HEAD_BYTES: usize = 256;
 
     /// One line of the process, or the news that it was too long to be kept.
@@ -48,7 +50,7 @@ pub(crate) mod lines {
     pub(crate) enum Line {
         /// A complete line, without its line feed (nor a carriage return).
         Text(String),
-        /// The line passed the bound: nothing of it was kept but its first bytes
+        /// The line passed the bound: nothing of it was kept but its first raw bytes
         /// (at most [`HEAD_BYTES`], never more than the bound), so that the answer
         /// to a pending request can still be told from a notification.
         TooLong {
@@ -74,11 +76,15 @@ pub(crate) mod lines {
         ))
     }
 
-    /// The integer `id` a JSON-RPC answer carries at its top level, read from the
-    /// head of a line that was dropped. `None` when the head does not start an
-    /// object, when `id` is not an integer (a string id is never a request of ours),
-    /// or when the only `id` sits inside a nested value (`params`, `result`): a
-    /// notification whose payload mentions an `id` is not an answer.
+    /// The integer `id` of the JSON-RPC **answer** whose line was dropped, read from
+    /// its head. It is returned only when the head shows an answer: a top-level
+    /// `result` or `error` key and no top-level `method` (a request of the peer carries
+    /// an `id` of its own, in the peer's numbering, which must never fail a request of
+    /// ours). `None` when the head does not start an object, when `id` is not an
+    /// integer followed by a JSON delimiter (`12.5` is not `12`; a string id is never
+    /// ours), when the only `id` sits inside a nested value, or when the head ends
+    /// before the keys that tell an answer (an `id` written after a huge `result`, a
+    /// key spelled with escapes: the request then falls back on its timeout).
     pub(crate) fn response_id_in_head(head: &str) -> Option<i64> {
         let bytes = head.as_bytes();
         let mut index = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
@@ -90,6 +96,8 @@ pub(crate) mod lines {
         // The key just read at depth 1, when the next token is its value.
         let mut key: Option<&str> = None;
         let mut expecting_value = false;
+        let mut id: Option<i64> = None;
+        let (mut answer, mut request) = (false, false);
         while index < bytes.len() {
             match bytes[index] {
                 b'"' => {
@@ -103,7 +111,7 @@ pub(crate) mod lines {
                     }
                     if end >= bytes.len() {
                         // The head was cut inside this string.
-                        return None;
+                        break;
                     }
                     if depth == 1 && !expecting_value {
                         key = std::str::from_utf8(&bytes[start..end]).ok();
@@ -113,25 +121,31 @@ pub(crate) mod lines {
                 b':' if depth == 1 => {
                     expecting_value = true;
                     index += 1;
-                    // The value of `id`, when it is an integer.
-                    if key == Some("id") {
-                        let rest = &head[index..];
-                        let digits = rest.trim_start();
-                        let end = digits
-                            .char_indices()
-                            .find(|(position, c)| {
-                                !(c.is_ascii_digit() || (*position == 0 && *c == '-'))
-                            })
-                            .map_or(digits.len(), |(position, _)| position);
-                        if end == 0 {
-                            return None;
-                        }
-                        // A head cut inside the number would read a truncated id:
-                        // the number must be followed by something.
-                        if end == digits.len() {
-                            return None;
-                        }
-                        return digits[..end].parse().ok();
+                    match key {
+                        Some("result" | "error") => answer = true,
+                        Some("method") => request = true,
+                        Some("id") => {
+                            // `index` follows an ASCII `:`: a character boundary.
+                            let digits = head[index..].trim_start();
+                            let end = digits
+                                .char_indices()
+                                .find(|(position, c)| {
+                                    !(c.is_ascii_digit() || (*position == 0 && *c == '-'))
+                                })
+                                .map_or(digits.len(), |(position, _)| position);
+                            // A number must be followed by a JSON delimiter: a head cut
+                            // inside it, or `12.5`/`1e3`, is not an integer id.
+                            let delimited = digits[end..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c == ',' || c == '}' || c.is_whitespace());
+                            id = if end > 0 && delimited {
+                                digits[..end].parse().ok()
+                            } else {
+                                None
+                            };
+                        },
+                        _ => {},
                     }
                 },
                 b',' if depth == 1 => {
@@ -144,16 +158,16 @@ pub(crate) mod lines {
                     index += 1;
                 },
                 b'}' | b']' => {
-                    depth = depth.checked_sub(1)?;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return None;
+                        break;
                     }
                     index += 1;
                 },
                 _ => index += 1,
             }
         }
-        None
+        if answer && !request { id } else { None }
     }
 
     /// A line reader that never holds more than `max` bytes of a line.
@@ -345,27 +359,42 @@ pub(crate) mod lines {
                 response_id_in_head(r#"{"id": -3 ,"error":{"code":-32000"#),
                 Some(-3)
             );
-            // A nested id is somebody else's: a notification is not an answer.
+            // The id after another top-level member is still the answer's.
             assert_eq!(
-                response_id_in_head(
-                    r#"{"jsonrpc":"2.0","method":"item/completed","params":{"id":5,"text":"#
-                ),
+                response_id_in_head(r#"{"a":{"b":[1,{"id":1}]},"id":9,"result":{"x":"#),
+                Some(9)
+            );
+            // A nested id is somebody else's.
+            assert_eq!(
+                response_id_in_head(r#"{"jsonrpc":"2.0","result":{"id":5,"text":"#),
+                None
+            );
+            // A REQUEST or notification of the peer carries an id in the peer's own
+            // numbering: it must never fail a request of ours.
+            assert_eq!(
+                response_id_in_head(r#"{"jsonrpc":"2.0","id":1,"method":"x","params":{"text":"#),
                 None
             );
             assert_eq!(
-                response_id_in_head(
-                    r#"{"jsonrpc":"2.0","method":"x","params":{"a":[{"id":1}]},"id":4,"#
-                ),
-                Some(4)
+                response_id_in_head(r#"{"method":"x","params":{},"id":4,"result":1,"#),
+                None
             );
+            // `12.5`, `1e3` and a head cut inside the number are not integer ids.
+            assert_eq!(response_id_in_head(r#"{"id":12.5,"result":"x"#), None);
+            assert_eq!(response_id_in_head(r#"{"id":1e3,"result":"x"#), None);
+            assert_eq!(response_id_in_head(r#"{"id":12"#), None);
+            assert_eq!(response_id_in_head(r#"{"result":"x","id":12"#), None);
             // A string id is never one of ours.
             assert_eq!(response_id_in_head(r#"{"id":"srv_7","result":{}"#), None);
-            // A head cut inside a string, or inside the number, reads nothing.
+            // No answer key in the head (id after a huge result, or nothing yet).
+            assert_eq!(
+                response_id_in_head(r#"{"id":3,"jsonrpc":"2.0","foo":"#),
+                None
+            );
             assert_eq!(
                 response_id_in_head(r#"{"jsonrpc":"2.0","method":"a very long met"#),
                 None
             );
-            assert_eq!(response_id_in_head(r#"{"id":12"#), None);
             // Not an object, or an object already closed before any id.
             assert_eq!(response_id_in_head("aaaaaaaa"), None);
             assert_eq!(response_id_in_head(r#"{"a":1}"#), None);

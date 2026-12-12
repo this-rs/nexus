@@ -383,17 +383,34 @@ async fn read_loop(
             // Typed `protocol`, nothing of the line kept but its head (see
             // `providers::lines`). When the head names a request of ours, that request
             // fails now, by name, instead of waiting for its timeout. An ordered request
-            // (`send_ordered`) is not concerned: its answer is read from the channel.
+            // (`send_ordered`) gets its failure on the channel, with its id.
             Line::TooLong { head } => {
-                let dropped = response_id_in_head(&head).and_then(|id| {
-                    process
+                if let Some(id) = response_id_in_head(&head) {
+                    // An ordered request is answered ON THE CHANNEL, in order: its
+                    // answer is replaced by a JSON-RPC error carrying the same id, so
+                    // the session sees a correlated failure, not an id-less warning.
+                    let ordered = process
+                        .ordered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    if ordered {
+                        let _ = inbound.send(Inbound::Response {
+                            id,
+                            outcome: Err(RpcError {
+                                code: -32603,
+                                message: too_long_error().to_string(),
+                                detail: None,
+                            }),
+                        });
+                    } else if let Some((method, waiting)) = process
                         .pending
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&id)
-                });
-                if let Some((method, waiting)) = dropped {
-                    let _ = waiting.send(Err(too_long_answer_error(&method)));
+                    {
+                        let _ = waiting.send(Err(too_long_answer_error(&method)));
+                    }
                 }
                 let _ = inbound.send(Inbound::Malformed(too_long_error().to_string()));
                 continue;
@@ -518,6 +535,38 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "the request fails when the answer is dropped, not at the timeout"
         );
+        process.shutdown().await;
+    }
+    #[tokio::test]
+    async fn an_ordered_answer_past_the_bound_reaches_the_channel_as_an_error_with_its_id() {
+        let script = "read line; \
+                      id=$(printf '%s' \"$line\" | sed -E 's/.*\"id\":([0-9]+).*/\\1/'); \
+                      printf '{\"id\":%s,\"result\":{\"blob\":\"' \"$id\"; \
+                      head -c 9437184 /dev/zero | tr '\\000' a; \
+                      printf '\"}}\\n'; sleep 30";
+        let launch = Launch {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env_policy: EnvPolicy::allowlist(),
+            env: Vec::new(),
+            cwd: std::env::temp_dir(),
+        };
+        let (process, mut inbound) = Process::spawn(&launch).unwrap();
+        let id = process.next_id();
+        process
+            .send_ordered(id, "session/prompt", serde_json::json!({}))
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(10), inbound.recv()).await {
+            Ok(Some(Inbound::Response {
+                id: got,
+                outcome: Err(error),
+            })) => {
+                assert_eq!(got, id, "the failure carries the id of the request");
+                assert!(error.message.contains("dropped"), "{}", error.message);
+            },
+            other => panic!("expected a correlated error, got {other:?}"),
+        }
         process.shutdown().await;
     }
 }

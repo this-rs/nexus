@@ -576,6 +576,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_over_long_request_of_the_peer_does_not_fail_a_request_of_ours() {
+        // While our request 1 waits, the peer sends ITS OWN request, id 1 too, with a
+        // 9 MiB body, then answers ours normally: the dropped line is not an answer.
+        let script = "read line; \
+                      printf '{\"id\":1,\"method\":\"item/x\",\"params\":{\"t\":\"'; \
+                      head -c 9437184 /dev/zero | tr '\\000' a; \
+                      printf '\"}}\\n'; \
+                      printf '{\"id\":1,\"result\":{\"ok\":true}}\\n'; sleep 30";
+        let launch = Launch {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env_policy: EnvPolicy::allowlist(),
+            env: Vec::new(),
+            cwd: std::env::temp_dir(),
+        };
+        let (process, _inbound) = Process::spawn(&launch).unwrap();
+        let answer = process
+            .request("ping", serde_json::json!({}), Duration::from_secs(20))
+            .await
+            .expect("the real answer is delivered, the peer's request did not steal the wait");
+        assert_eq!(answer, serde_json::json!({"ok": true}));
+        process.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_classified_request_whose_answer_passes_the_bound_is_indeterminate() {
         let (process, _inbound) = Process::spawn(&over_long_answer_launch()).unwrap();
         let (error, failure) = process
