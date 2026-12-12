@@ -1003,6 +1003,9 @@ impl CodexProvider {
                     approval_policy: Some(approval),
                     sandbox: Some(sandbox),
                     config,
+                    // The history is never read here, and a long one does not fit in a
+                    // line (`wire::ThreadResumeParams::exclude_turns`).
+                    exclude_turns: Some(true),
                 }),
             ),
             None => {

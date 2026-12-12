@@ -768,7 +768,7 @@ async fn read_loop(inner: Arc<StdioInner>, stdout: ChildStdout) {
         let line = match line {
             Line::Text(line) => line,
             // A reply may have been the one dropped: nobody waits for it forever.
-            Line::TooLong => {
+            Line::TooLong { .. } => {
                 inner.fail_pending(McpError::Failed(too_long_error()));
                 continue;
             },

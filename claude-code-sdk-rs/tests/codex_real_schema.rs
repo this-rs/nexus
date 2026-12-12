@@ -233,6 +233,7 @@ fn thread_resume_turn_start_and_interrupt_satisfy_the_real_schema() {
             "mcp_servers.one.env.PATH".into(),
             json!("/server/bin"),
         )])),
+        exclude_turns: Some(true),
     };
     must_satisfy(
         "ThreadResumeParams.json",

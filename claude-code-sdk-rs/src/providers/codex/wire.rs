@@ -312,6 +312,19 @@ pub struct ThreadResumeParams {
     /// The same scoped config overrides as a fresh thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Map<String, Value>>,
+    /// `true`: the answer carries the thread's metadata and nothing of its history
+    /// (`thread.turns` stays empty). The adapter reads `thread.id` and `model` only;
+    /// with the history, the answer of a long thread passes the 8 MiB line bound
+    /// of the process reader and the resume fails — measured
+    /// on codex-cli 0.174.0: 18.4 MiB for a 10-turn / 4 491-item thread, 421 KiB with
+    /// the flag. A server that predates the field ignores it (measured: 0.174.0
+    /// accepts an unknown parameter).
+    #[serde(
+        default,
+        rename = "excludeTurns",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclude_turns: Option<bool>,
 }
 
 /// A thread, as much as the adapter reads.
