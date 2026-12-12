@@ -38,13 +38,23 @@ pub(crate) mod lines {
     /// model message fits; a flood does not).
     pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+    /// Bytes kept from the start of a line that passed the bound: enough to read the
+    /// `id` of a JSON-RPC answer written id-first (`{"id":2,"result":…`, as Codex
+    /// writes it), never its content.
+    pub(crate) const HEAD_BYTES: usize = 256;
+
     /// One line of the process, or the news that it was too long to be kept.
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum Line {
         /// A complete line, without its line feed (nor a carriage return).
         Text(String),
-        /// The line passed the bound: nothing of it was kept.
-        TooLong,
+        /// The line passed the bound: nothing of it was kept but its first bytes
+        /// (at most [`HEAD_BYTES`], never more than the bound), so that the answer
+        /// to a pending request can still be told from a notification.
+        TooLong {
+            /// The start of the line, lossily decoded.
+            head: String,
+        },
     }
 
     /// The error a transport reports for [`Line::TooLong`]: `protocol`, no content.
@@ -52,6 +62,98 @@ pub(crate) mod lines {
         ProviderError::protocol(format!(
             "a line from the process passed {MAX_LINE_BYTES} bytes and was dropped"
         ))
+    }
+
+    /// The error a request gets when the line that answered it passed the bound:
+    /// `protocol`, named after the request. Without it the request would wait for an
+    /// answer that is already gone, until its timeout (measured: a Codex
+    /// `thread/resume` answering 18.4 MiB of history ended in 30 silent seconds).
+    pub(crate) fn too_long_answer_error(method: &str) -> ProviderError {
+        ProviderError::protocol(format!(
+            "the answer to `{method}` passed {MAX_LINE_BYTES} bytes and was dropped"
+        ))
+    }
+
+    /// The integer `id` a JSON-RPC answer carries at its top level, read from the
+    /// head of a line that was dropped. `None` when the head does not start an
+    /// object, when `id` is not an integer (a string id is never a request of ours),
+    /// or when the only `id` sits inside a nested value (`params`, `result`): a
+    /// notification whose payload mentions an `id` is not an answer.
+    pub(crate) fn response_id_in_head(head: &str) -> Option<i64> {
+        let bytes = head.as_bytes();
+        let mut index = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
+        if bytes[index] != b'{' {
+            return None;
+        }
+        index += 1;
+        let mut depth = 1usize;
+        // The key just read at depth 1, when the next token is its value.
+        let mut key: Option<&str> = None;
+        let mut expecting_value = false;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => {
+                    let start = index + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != b'"' {
+                        if bytes[end] == b'\\' {
+                            end += 1;
+                        }
+                        end += 1;
+                    }
+                    if end >= bytes.len() {
+                        // The head was cut inside this string.
+                        return None;
+                    }
+                    if depth == 1 && !expecting_value {
+                        key = std::str::from_utf8(&bytes[start..end]).ok();
+                    }
+                    index = end + 1;
+                },
+                b':' if depth == 1 => {
+                    expecting_value = true;
+                    index += 1;
+                    // The value of `id`, when it is an integer.
+                    if key == Some("id") {
+                        let rest = &head[index..];
+                        let digits = rest.trim_start();
+                        let end = digits
+                            .char_indices()
+                            .find(|(position, c)| {
+                                !(c.is_ascii_digit() || (*position == 0 && *c == '-'))
+                            })
+                            .map_or(digits.len(), |(position, _)| position);
+                        if end == 0 {
+                            return None;
+                        }
+                        // A head cut inside the number would read a truncated id:
+                        // the number must be followed by something.
+                        if end == digits.len() {
+                            return None;
+                        }
+                        return digits[..end].parse().ok();
+                    }
+                },
+                b',' if depth == 1 => {
+                    expecting_value = false;
+                    key = None;
+                    index += 1;
+                },
+                b'{' | b'[' => {
+                    depth += 1;
+                    index += 1;
+                },
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return None;
+                    }
+                    index += 1;
+                },
+                _ => index += 1,
+            }
+        }
+        None
     }
 
     /// A line reader that never holds more than `max` bytes of a line.
@@ -107,11 +209,23 @@ pub(crate) mod lines {
                     continue;
                 }
                 if self.line.len() + length > self.max {
-                    // Checked before copying: nothing past the bound is ever held.
+                    // Checked before copying: nothing past the bound is ever held. The
+                    // head is taken from what is held and from the buffer, within the
+                    // same bound.
+                    let keep = HEAD_BYTES.min(self.max);
+                    let head: Vec<u8> = self
+                        .line
+                        .iter()
+                        .chain(available[..length].iter())
+                        .take(keep)
+                        .copied()
+                        .collect();
                     self.line = Vec::new();
                     self.discarding = !ended;
                     self.reader.consume(consumed);
-                    return Ok(Some(Line::TooLong));
+                    return Ok(Some(Line::TooLong {
+                        head: String::from_utf8_lossy(&head).into_owned(),
+                    }));
                 }
                 self.line.extend_from_slice(&available[..length]);
                 self.reader.consume(consumed);
@@ -162,7 +276,14 @@ pub(crate) mod lines {
             let read = Arc::new(AtomicUsize::new(0));
             let mut lines = BoundedLines::with_limit(Endless(Arc::clone(&read)), 1024);
             let first = lines.next_line().await.unwrap();
-            assert_eq!(first, Some(Line::TooLong));
+            let Some(Line::TooLong { head }) = first else {
+                panic!("expected the endless line to be dropped, got {first:?}");
+            };
+            assert_eq!(
+                head,
+                "a".repeat(HEAD_BYTES),
+                "the head is kept, nothing more"
+            );
             assert!(lines.held() <= 1024, "held {}", lines.held());
             // The reader stopped right after the bound: one buffer past it at most,
             // not the gigabytes an endless stream would have cost.
@@ -175,7 +296,13 @@ pub(crate) mod lines {
         async fn an_over_long_line_is_dropped_and_the_next_ones_are_read() {
             let text = format!("{}\nok\r\nlast", "x".repeat(50));
             let mut lines = BoundedLines::with_limit(text.as_bytes(), 10);
-            assert_eq!(lines.next_line().await.unwrap(), Some(Line::TooLong));
+            // The head never exceeds the bound, even when the bound is below HEAD_BYTES.
+            assert_eq!(
+                lines.next_line().await.unwrap(),
+                Some(Line::TooLong {
+                    head: "x".repeat(10)
+                })
+            );
             assert_eq!(
                 lines.next_line().await.unwrap(),
                 Some(Line::Text("ok".into()))
@@ -194,8 +321,55 @@ pub(crate) mod lines {
             let input = format!("{exact}\n{}", "z".repeat(11));
             let mut lines = BoundedLines::with_limit(input.as_bytes(), 10);
             assert_eq!(lines.next_line().await.unwrap(), Some(Line::Text(exact)));
-            assert_eq!(lines.next_line().await.unwrap(), Some(Line::TooLong));
+            assert_eq!(
+                lines.next_line().await.unwrap(),
+                Some(Line::TooLong {
+                    head: "z".repeat(10)
+                })
+            );
             assert_eq!(lines.next_line().await.unwrap(), None);
+        }
+
+        #[test]
+        fn the_id_of_a_dropped_answer_is_read_from_its_head_and_only_there() {
+            // Codex writes the id first (measured on 0.174.0).
+            assert_eq!(
+                response_id_in_head(r#"{"id":2,"result":{"thread":{"id":"01a2"#),
+                Some(2)
+            );
+            assert_eq!(
+                response_id_in_head(r#" {"jsonrpc":"2.0","id":17,"result":[1,"#),
+                Some(17)
+            );
+            assert_eq!(
+                response_id_in_head(r#"{"id": -3 ,"error":{"code":-32000"#),
+                Some(-3)
+            );
+            // A nested id is somebody else's: a notification is not an answer.
+            assert_eq!(
+                response_id_in_head(
+                    r#"{"jsonrpc":"2.0","method":"item/completed","params":{"id":5,"text":"#
+                ),
+                None
+            );
+            assert_eq!(
+                response_id_in_head(
+                    r#"{"jsonrpc":"2.0","method":"x","params":{"a":[{"id":1}]},"id":4,"#
+                ),
+                Some(4)
+            );
+            // A string id is never one of ours.
+            assert_eq!(response_id_in_head(r#"{"id":"srv_7","result":{}"#), None);
+            // A head cut inside a string, or inside the number, reads nothing.
+            assert_eq!(
+                response_id_in_head(r#"{"jsonrpc":"2.0","method":"a very long met"#),
+                None
+            );
+            assert_eq!(response_id_in_head(r#"{"id":12"#), None);
+            // Not an object, or an object already closed before any id.
+            assert_eq!(response_id_in_head("aaaaaaaa"), None);
+            assert_eq!(response_id_in_head(r#"{"a":1}"#), None);
+            assert_eq!(response_id_in_head(""), None);
         }
     }
 }

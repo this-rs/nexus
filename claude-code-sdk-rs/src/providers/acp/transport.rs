@@ -40,7 +40,9 @@ use super::map::classify_rpc_error;
 use super::wire::{self, Frame, RpcError};
 use crate::agent::{ProviderError, redact};
 use crate::providers::claude_code::cancel;
-use crate::providers::lines::{BoundedLines, Line, too_long_error};
+use crate::providers::lines::{
+    BoundedLines, Line, response_id_in_head, too_long_answer_error, too_long_error,
+};
 use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// What the reader hands the session.
@@ -93,12 +95,16 @@ pub struct Launch {
     pub cwd: PathBuf,
 }
 
-type Waiting = oneshot::Sender<Result<Value, RpcError>>;
+/// What a pending request is woken with: the agent's answer (a result or its JSON-RPC
+/// error), or the transport's own failure to deliver it (an answer past the line bound).
+type Waiting = oneshot::Sender<Result<Result<Value, RpcError>, ProviderError>>;
 
 /// A running agent.
 pub struct Process {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    pending: Mutex<HashMap<i64, Waiting>>,
+    /// The requests waiting for an answer, each with its method (named in the error
+    /// when its answer is dropped).
+    pending: Mutex<HashMap<i64, (String, Waiting)>>,
     ordered: Mutex<HashSet<i64>>,
     next_id: AtomicI64,
     child: tokio::sync::Mutex<Child>,
@@ -255,7 +261,7 @@ impl Process {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, sender);
+            .insert(id, (method.to_owned(), sender));
         if let Err(error) = self.write(&wire::request_line(id, method, params)).await {
             self.pending
                 .lock()
@@ -264,7 +270,9 @@ impl Process {
             return Err(error);
         }
         match tokio::time::timeout(within, receiver).await {
-            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Ok(Ok(outcome))) => Ok(outcome),
+            // The reader saw the answer and could not keep it (a line past the bound).
+            Ok(Ok(Err(transport))) => Err(transport),
             // The reader dropped the sender: the process is gone.
             Ok(Err(_)) => Err(self.died_error()),
             Err(_) => {
@@ -372,8 +380,21 @@ async fn read_loop(
     while let Ok(Some(line)) = lines.next_line().await {
         let line = match line {
             Line::Text(line) => line,
-            // Typed `protocol`, nothing of the line kept (see `providers::lines`).
-            Line::TooLong => {
+            // Typed `protocol`, nothing of the line kept but its head (see
+            // `providers::lines`). When the head names a request of ours, that request
+            // fails now, by name, instead of waiting for its timeout. An ordered request
+            // (`send_ordered`) is not concerned: its answer is read from the channel.
+            Line::TooLong { head } => {
+                let dropped = response_id_in_head(&head).and_then(|id| {
+                    process
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id)
+                });
+                if let Some((method, waiting)) = dropped {
+                    let _ = waiting.send(Err(too_long_answer_error(&method)));
+                }
                 let _ = inbound.send(Inbound::Malformed(too_long_error().to_string()));
                 continue;
             },
@@ -398,8 +419,8 @@ async fn read_loop(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id);
-                if let Some(waiting) = waiting {
-                    let _ = waiting.send(outcome);
+                if let Some((_, waiting)) = waiting {
+                    let _ = waiting.send(Ok(outcome));
                 }
             },
             Ok(Frame::Request { id, method, params }) => {
@@ -455,6 +476,48 @@ mod tests {
             Ok(Some(Inbound::Notification { method, .. })) => assert_eq!(method, "after"),
             other => panic!("expected the next line to be read, got {other:?}"),
         }
+        process.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_answer_passes_the_bound_fails_at_once_by_name_not_by_timeout() {
+        // The agent answers the first request it reads with 9 MiB on one line, the
+        // request's own id first, then stays alive.
+        let script = "read line; \
+                      id=$(printf '%s' \"$line\" | sed -E 's/.*\"id\":([0-9]+).*/\\1/'); \
+                      printf '{\"id\":%s,\"result\":{\"blob\":\"' \"$id\"; \
+                      head -c 9437184 /dev/zero | tr '\\000' a; \
+                      printf '\"}}\\n'; sleep 30";
+        let launch = Launch {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env_policy: EnvPolicy::allowlist(),
+            env: Vec::new(),
+            cwd: std::env::temp_dir(),
+        };
+        let (process, _inbound) = Process::spawn(&launch).unwrap();
+        let started = std::time::Instant::now();
+        let error = process
+            .request(
+                "session/load",
+                serde_json::json!({}),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("an answer past the bound cannot be served");
+        assert!(
+            matches!(error, ProviderError::Protocol { .. }),
+            "typed `protocol`, not a timeout: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("`session/load`") && text.contains("dropped"),
+            "{text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the request fails when the answer is dropped, not at the timeout"
+        );
         process.shutdown().await;
     }
 }

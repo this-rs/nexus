@@ -30,7 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::wire::{self, Frame, RpcError};
 use crate::agent::{ProviderError, redact};
 use crate::providers::claude_code::cancel;
-use crate::providers::lines::{BoundedLines, Line, too_long_error};
+use crate::providers::lines::{
+    BoundedLines, Line, response_id_in_head, too_long_answer_error, too_long_error,
+};
 use crate::transport::spawn::{EnvPolicy, LaunchContext, isolated_command_in};
 
 /// What the reader hands the session.
@@ -77,7 +79,9 @@ pub struct Launch {
     pub cwd: PathBuf,
 }
 
-type Waiting = oneshot::Sender<Result<Value, RpcError>>;
+/// What a pending request is woken with: the server's answer (a result or its JSON-RPC
+/// error), or the transport's own failure to deliver it (an answer past the line bound).
+type Waiting = oneshot::Sender<Result<Result<Value, RpcError>, ProviderError>>;
 
 /// How a request ended, when the difference matters (see
 /// [`Process::request_classified`]).
@@ -95,7 +99,9 @@ pub enum RequestFailure {
 /// A running `codex app-server`.
 pub struct Process {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    pending: Mutex<HashMap<i64, Waiting>>,
+    /// The requests waiting for an answer, each with its method (named in the error
+    /// when its answer is dropped).
+    pending: Mutex<HashMap<i64, (String, Waiting)>>,
     next_id: AtomicI64,
     child: tokio::sync::Mutex<Child>,
     pid: Option<u32>,
@@ -232,7 +238,7 @@ impl Process {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, sender);
+            .insert(id, (method.to_owned(), sender));
         if let Err(error) = self.write(&wire::request_line(id, method, params)).await {
             self.pending
                 .lock()
@@ -241,12 +247,14 @@ impl Process {
             return Err(error);
         }
         match tokio::time::timeout(within, receiver).await {
-            Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(RpcError { code, message }))) => Err(if code == -32001 {
+            Ok(Ok(Ok(Ok(result)))) => Ok(result),
+            Ok(Ok(Ok(Err(RpcError { code, message })))) => Err(if code == -32001 {
                 ProviderError::Overloaded
             } else {
                 ProviderError::protocol(format!("`{method}` refused ({code}): {message}"))
             }),
+            // The reader saw the answer and could not keep it (a line past the bound).
+            Ok(Ok(Err(transport))) => Err(transport),
             // The reader dropped the sender: the process is gone.
             Ok(Err(_)) => Err(self.died_error()),
             Err(_) => {
@@ -279,7 +287,7 @@ impl Process {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, sender);
+            .insert(id, (method.to_owned(), sender));
         if let Err(error) = self.write(&wire::request_line(id, method, params)).await {
             self.pending
                 .lock()
@@ -290,10 +298,10 @@ impl Process {
             return Err((error, RequestFailure::Indeterminate));
         }
         match tokio::time::timeout(within, receiver).await {
-            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Ok(Ok(result)))) => Ok(result),
             // The server answered with an error: it processed the request, so no call
             // exists behind it.
-            Ok(Ok(Err(RpcError { code, message }))) => Err((
+            Ok(Ok(Ok(Err(RpcError { code, message })))) => Err((
                 if code == -32001 {
                     ProviderError::Overloaded
                 } else {
@@ -301,6 +309,9 @@ impl Process {
                 },
                 RequestFailure::Refused,
             )),
+            // The server answered and the answer was dropped (a line past the bound):
+            // the call ran, its outcome is unknown.
+            Ok(Ok(Err(transport))) => Err((transport, RequestFailure::Indeterminate)),
             // The reader dropped the sender: the process died, possibly after running it.
             Ok(Err(_)) => Err((self.died_error(), RequestFailure::Indeterminate)),
             Err(_) => {
@@ -419,8 +430,22 @@ async fn read_loop(
     while let Ok(Some(line)) = lines.next_line().await {
         let line = match line {
             Line::Text(line) => line,
-            // Typed `protocol`, nothing of the line kept (see `providers::lines`).
-            Line::TooLong => {
+            // Typed `protocol`, nothing of the line kept but its head (see
+            // `providers::lines`). When the head names a request of ours (Codex writes
+            // `{"id":N,` first), that request fails now, by name — it would otherwise
+            // wait for an answer already gone until its timeout: 30 silent seconds,
+            // measured on a `thread/resume` whose history did not fit in a line.
+            Line::TooLong { head } => {
+                let dropped = response_id_in_head(&head).and_then(|id| {
+                    process
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id)
+                });
+                if let Some((method, waiting)) = dropped {
+                    let _ = waiting.send(Err(too_long_answer_error(&method)));
+                }
                 let _ = inbound.send(Inbound::Malformed(too_long_error().to_string()));
                 continue;
             },
@@ -437,8 +462,8 @@ async fn read_loop(
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&id)
                 });
-                if let Some(waiting) = waiting {
-                    let _ = waiting.send(outcome);
+                if let Some((_, waiting)) = waiting {
+                    let _ = waiting.send(Ok(outcome));
                 }
             },
             Ok(Frame::Request { id, method, params }) => {
@@ -494,6 +519,72 @@ mod tests {
             Ok(Some(Inbound::Notification { method, .. })) => assert_eq!(method, "after"),
             other => panic!("expected the next line to be read, got {other:?}"),
         }
+        process.shutdown().await;
+    }
+
+    /// A server that answers the first request it reads with 9 MiB on one line, the
+    /// request's own id first (as Codex writes its answers), then stays alive.
+    fn over_long_answer_launch() -> Launch {
+        let script = "read line; \
+                      id=$(printf '%s' \"$line\" | sed -E 's/.*\"id\":([0-9]+).*/\\1/'); \
+                      printf '{\"id\":%s,\"result\":{\"thread\":{\"turns\":\"' \"$id\"; \
+                      head -c 9437184 /dev/zero | tr '\\000' a; \
+                      printf '\"}}}\\n'; sleep 30";
+        Launch {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env_policy: EnvPolicy::allowlist(),
+            env: Vec::new(),
+            cwd: std::env::temp_dir(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_answer_passes_the_bound_fails_at_once_by_name_not_by_timeout() {
+        let (process, mut inbound) = Process::spawn(&over_long_answer_launch()).unwrap();
+        let started = std::time::Instant::now();
+        // A timeout well above what the test allows: reaching it is the defect.
+        let error = process
+            .request(
+                "thread/resume",
+                serde_json::json!({}),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("an answer past the bound cannot be served");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, ProviderError::Protocol { .. }),
+            "typed `protocol`, not a timeout: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("`thread/resume`"),
+            "named after the request: {text}"
+        );
+        assert!(text.contains("dropped"), "{text}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the request fails when the answer is dropped, not at the timeout: {elapsed:?}"
+        );
+        // The stream still reports the dropped line, and goes on.
+        match tokio::time::timeout(Duration::from_secs(5), inbound.recv()).await {
+            Ok(Some(Inbound::Malformed(reason))) => assert!(reason.contains("dropped"), "{reason}"),
+            other => panic!("expected the over-long line to be reported, got {other:?}"),
+        }
+        process.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_classified_request_whose_answer_passes_the_bound_is_indeterminate() {
+        let (process, _inbound) = Process::spawn(&over_long_answer_launch()).unwrap();
+        let (error, failure) = process
+            .request_classified("turn/start", serde_json::json!({}), Duration::from_secs(20))
+            .await
+            .expect_err("an answer past the bound cannot be served");
+        assert!(matches!(error, ProviderError::Protocol { .. }), "{error:?}");
+        // The server answered: the call ran, only its outcome is lost.
+        assert_eq!(failure, RequestFailure::Indeterminate);
         process.shutdown().await;
     }
 

@@ -1609,6 +1609,10 @@ async fn resume_reopens_the_thread_of_the_token() {
     );
     let resume = &staging.requests("thread/resume")[0]["params"];
     assert_eq!(resume["threadId"], "thr_prev");
+    assert_eq!(
+        resume["excludeTurns"], true,
+        "the history is never read by the adapter, and a long one does not fit in a line"
+    );
     let events = turn(&*session).await;
     assert!(
         matches!(done(&events), AgentEvent::Done { provider_session_id: Some(id), .. } if id == "thr_prev")
