@@ -1126,11 +1126,6 @@ impl AgentSession for CodexSession {
                         .efforts
                         .plan(state.effort, state.effort_sent, state.model.as_deref());
                 params.effort = effort.field.take();
-                // Said before the dispatch, on the stream already reserved: it opens the
-                // turn whatever the server prints first.
-                if let Some(notice) = effort.notice.take() {
-                    let _ = sink.send(notice);
-                }
                 // `session_start`'s context opens the first user message, and
                 // `user_prompt_submit`'s follows the prompt, as the native harness does.
                 // Both are CLONED here: they are consumed only once a turn is dispatched,
@@ -1146,7 +1141,11 @@ impl AgentSession for CodexSession {
                 state.prompt_stop = None;
                 state.dispatch = Dispatch::Writing;
                 state.owner_pending = true;
-                (false, Some(params), Some((state.effort, effort.sent)))
+                (
+                    false,
+                    Some(params),
+                    Some((state.effort, effort.sent, effort.notice)),
+                )
             }
         };
         if stopped {
@@ -1189,9 +1188,9 @@ impl AgentSession for CodexSession {
         // own terminal.
         slot.disarm();
         let (answered, answer) = tokio::sync::oneshot::channel();
+        let (asked_effort, mut effort_sent, notice) = effort.unwrap_or_default();
         {
             let core = Arc::clone(&self.core);
-            let (asked_effort, mut effort_sent) = effort.unwrap_or_default();
             tokio::spawn(async move {
                 // The dispatch write takes the wire gate: a cancel can never be written
                 // before the turn it cancels. The gate is dropped before any cancel path
@@ -1283,9 +1282,6 @@ impl AgentSession for CodexSession {
                     state.owner_pending = false;
                     if alive { state.stop } else { None }
                 };
-                if effort_refused {
-                    core.emit(effort_ignored(asked_effort));
-                }
                 core.turn_known.notify_waiters();
                 // An interrupt that arrived while the request was in flight and whose turn
                 // is still alive: the cancel is tied to THIS seq (never to a newer turn).
@@ -1309,18 +1305,23 @@ impl AgentSession for CodexSession {
                         }
                     });
                 }
-                let _ = answered.send(Ok(()));
+                let _ = answered.send(Ok(effort_refused));
             });
         }
-        match answer.await {
-            Ok(Ok(())) => {},
+        // The retry may have reached its terminal before turn/start even answered.
+        // Prepend exactly one verdict to THIS receiver, never to the current (possibly
+        // newer) turn or out-of-band queue. Nothing has been yielded to the caller yet.
+        let verdict = match answer.await {
+            Ok(Ok(true)) => Some(effort_ignored(asked_effort)),
+            Ok(Ok(false)) => notice,
             // The refusal is the answer of `send_turn`; the owner already released the slot.
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(ProviderError::Closed),
-        }
-        Ok(Box::pin(
+        };
+        use futures::StreamExt;
+        Ok(Box::pin(futures::stream::iter(verdict).chain(
             tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
-        ))
+        )))
     }
 
     async fn answer_permission(

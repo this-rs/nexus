@@ -253,11 +253,16 @@ pub struct SessionSpec {
     `CLAUDE_CODE_EFFORT_LEVEL` l'emporte, d'où la relecture ; `effortLevel: null` rend le défaut du MODÈLE et
     non la valeur de lancement, d'où une lecture de celle-ci avant le premier changement. L'attente est bornée
     (2 s, puis 250 ms tant que le CLI se tait). CLI trop ancien, erreur, silence, ou modèle sans effort (Haiku
-    4.5 relit `null`) → `reasoning_effort_ignored`.
+    4.5 relit `null`) → `reasoning_effort_ignored`. Sans niveau explicite au lancement, une lecture initiale
+    impossible interdit toute écriture ; si seule la comparaison avec le défaut échoue, le niveau initial lu
+    reste la valeur à rétablir. Un arrêt pendant le réglage termine le tour localement, sans envoyer le prompt.
+    Un envoi abandonné libère sa réservation et le tour suivant corrige tout réglage déjà parti.
   - **Codex** : `turn/start.effort` (schéma 0.174.0, aucun vrai tour joué), collant côté serveur et sans valeur
     « défaut » : le retour réécrit le niveau de lancement (`thread/start` → `reasoningEffort`), sinon le défaut
     que `model/list` donne au modèle. `applied` est toujours `null`. Un `turn/start` refusé avec un effort est
-    redemandé une fois sans lui. `before_turn` n'y est toujours pas appelé : seul `set_reasoning_effort` agit.
+    redemandé une fois sans lui. Dans ce cas, une seule notice `reasoning_effort_ignored` ouvre le flux du
+    tour, même si sa notification de fin a précédé la réponse. `before_turn` n'y est toujours pas appelé :
+    seul `set_reasoning_effort` agit.
     Après une reprise, la valeur de lancement est le dernier effort laissé sur le fil.
   - **Natif** : Messages API → `xhigh` = 32 000 et `max` = 62 000 jetons de réflexion ; OpenAI-compatible →
     `"xhigh"` / `"max"` tels quels. Le refus se replie comme ci-dessus ; celui de `xhigh` ou `max` ne ferme que

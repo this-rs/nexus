@@ -2414,6 +2414,95 @@ async fn a_cli_that_never_answers_delays_the_turn_by_a_bounded_wait_and_less_the
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn effort_never_overwrites_an_unreadable_launch_setting() {
+    let (fake, provider, spec) = stage(effort_script(json!({"mode": "error"}), 1));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+    session.close().await.unwrap();
+    assert_eq!(
+        effort_lines(&fake.stdin_json()),
+        [json!("read"), json!("turn")]
+    );
+}
+
+#[tokio::test]
+async fn interrupt_during_effort_never_sends_the_stopped_prompt() {
+    let (fake, provider, spec) = stage(effort_script(json!({"mode": "silent"}), 2));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let mut sending = session.send_turn(TurnInput::text("must not leave"));
+    tokio::select! {
+        _ = stdin_line(&fake, "get_settings") => {},
+        _ = &mut sending => panic!("turn dispatched before the effort probe"),
+    }
+    assert!(
+        session
+            .interrupt(InterruptScope::TurnOnly)
+            .await
+            .unwrap()
+            .turn_interrupted
+    );
+    let events = read_turn(sending.await.unwrap(), |_| async {}).await;
+    assert_eq!(stop_reason(&events), Some(StopReason::Interrupted));
+    session.set_reasoning_effort(None).await.unwrap();
+    effort_turn(&*session).await;
+    assert!(
+        !fake
+            .stdin_lines()
+            .iter()
+            .any(|line| line.contains("must not leave") || line.contains(INTERRUPT_MARK))
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_send_during_effort_releases_its_reservation_and_restores_the_launch() {
+    let (fake, provider, mut spec) = stage(effort_script(json!({"mode": "silent"}), 1));
+    // With --effort the launch is known, so the first read follows a real write.
+    spec.extensions.insert(
+        "claude_code".to_owned(),
+        json!({"extra_args":{"effort":"low"}}),
+    );
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let mut sending = session.send_turn(TurnInput::text("dropped"));
+    tokio::select! {
+        _ = stdin_line(&fake, "get_settings") => {},
+        _ = &mut sending => panic!("turn dispatched before the effort probe"),
+    }
+    drop(sending);
+    session.set_reasoning_effort(None).await.unwrap();
+    effort_turn(&*session).await;
+    assert_eq!(
+        effort_lines(&fake.stdin_json()),
+        [
+            json!("high"),
+            json!("read"),
+            json!("low"),
+            json!("read"),
+            json!("turn")
+        ]
+    );
+    assert!(
+        !fake
+            .stdin_lines()
+            .iter()
+            .any(|line| line.contains("dropped"))
+    );
+    session.close().await.unwrap();
+}
+
 /// A directive that names a model and an effort: the model is written first, so the effort
 /// is read on the model that runs the turn.
 #[tokio::test]

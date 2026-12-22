@@ -3080,12 +3080,36 @@ async fn an_effort_codex_refuses_does_not_fail_the_turn() {
         .await
         .unwrap();
     let said = effort_said(&*session).await;
-    assert!(
-        said.contains(&("ignored".to_owned(), json!("max"))),
-        "{said:?}"
-    );
+    assert_eq!(said, [("ignored".to_owned(), json!("max"))]);
     session.close().await.unwrap();
     assert_eq!(efforts_sent(&staging), [Some("max".to_owned()), None]);
+}
+
+// The fake's sync response proves the terminal was routed before the retry answered.
+#[tokio::test]
+async fn a_refused_effort_belongs_to_the_turn_even_when_its_terminal_precedes_the_retry_reply() {
+    let staging = Staging::new();
+    let setup = effort_transcript(Value::Null, json!([]), 0, true);
+    let mut transcript = setup.lines().take(5).collect::<Vec<_>>().join("\n");
+    transcript.push_str(r#"
+{"op":"expect","method":"turn/start","defer":true,"defer_name":"retry"}
+{"op":"notify","method":"turn/started","params":{"threadId":"thr_1","turn":{"id":"t","status":"inProgress","items":[]}}}
+{"op":"notify","method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"t","status":"completed","items":[]}}}
+{"op":"server_request","id":"sync","method":"fake/sync","params":{}}
+{"op":"await_response","id":"sync"}
+{"op":"reply","name":"retry","result":{"turn":{"id":"t","status":"inProgress","items":[]}}}
+{"op":"wait_eof"}
+"#);
+    let session = open_effort(&staging, &transcript).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Max))
+        .await
+        .unwrap();
+    assert_eq!(
+        effort_said(&*session).await,
+        [("ignored".to_owned(), json!("max"))]
+    );
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

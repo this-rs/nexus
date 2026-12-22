@@ -466,6 +466,8 @@ struct State {
     exit_code: Option<i32>,
     /// Sink of the running turn; `Some` exactly while a turn is running.
     turn: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// The input has not been dispatched. An interrupt at this point is local.
+    preparing: Option<Arc<Notify>>,
     out_of_band: VecDeque<AgentEvent>,
     out_of_band_dropped: u64,
     out_of_band_taken: bool,
@@ -567,6 +569,7 @@ impl Core {
                 dead: false,
                 exit_code: None,
                 turn: None,
+                preparing: None,
                 out_of_band: VecDeque::new(),
                 out_of_band_dropped: 0,
                 out_of_band_taken: false,
@@ -595,11 +598,14 @@ impl Core {
         self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Writes our own control requests in order and waits for their answers, `within` for
-    /// all of them together. One entry per request: the `response` object of its answer,
-    /// `None` when none came (late, or the CLI is gone).
-    async fn ask(&self, requests: &[(String, String)], within: Duration) -> Vec<Option<Value>> {
-        let deadline = tokio::time::Instant::now() + within;
+    /// Writes our own control requests in order and waits for their answers, with one
+    /// deadline for the whole exchange including the initial launch read. One entry per
+    /// request: the `response` object, or `None` if late or the CLI is gone.
+    async fn ask(
+        &self,
+        requests: &[(String, String)],
+        deadline: tokio::time::Instant,
+    ) -> Vec<Option<Value>> {
         let mut receivers = Vec::with_capacity(requests.len());
         for (id, line) in requests {
             let (sender, receiver) = oneshot::channel();
@@ -1496,7 +1502,7 @@ fn neutral_hooks(
 /// A live Claude Code session.
 struct ClaudeCodeSession {
     core: Arc<Core>,
-    /// Locked only to send the input of a turn and to disconnect.
+    /// Serializes input with a following interrupt and disconnect.
     client: tokio::sync::Mutex<InteractiveClient>,
     /// The host's hooks, for `before_turn` (the tool and compaction hooks go
     /// through the CLI's hook protocol).
@@ -1650,7 +1656,19 @@ impl ClaudeCodeSession {
             Plan::Nothing => {},
             Plan::Say(event) => self.core.emit(*event),
             Plan::Write(exchange) => {
-                let answers = self.core.ask(&exchange.requests, wait).await;
+                let deadline = tokio::time::Instant::now() + wait;
+                let (probe, rest) = exchange
+                    .requests
+                    .split_at(usize::from(exchange.launch_read.is_some()));
+                let mut answers = self.core.ask(probe, deadline).await;
+                let refused = self
+                    .effort()
+                    .begin_write(&exchange, answers.first().and_then(Option::as_ref));
+                if let Some(event) = refused {
+                    self.core.emit(event);
+                    return;
+                }
+                answers.extend(self.core.ask(rest, deadline).await);
                 let event = self.effort().settle(&exchange, model.as_deref(), &answers);
                 self.core.emit(event);
             },
@@ -1659,6 +1677,24 @@ impl ClaudeCodeSession {
 
     fn effort(&self) -> MutexGuard<'_, EffortState> {
         self.effort.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Until the input is dispatched this future owns the reservation and the only pending
+/// control exchange. Dropping it must leave the session usable, even mid-read.
+struct PreparingTurn<'a> {
+    core: &'a Core,
+    armed: bool,
+}
+
+impl Drop for PreparingTurn<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.core.lock();
+            self.core.awaited().clear();
+            state.preparing = None;
+            state.turn = None;
+        }
     }
 }
 
@@ -1693,10 +1729,11 @@ impl AgentSession for ClaudeCodeSession {
     }
 
     async fn send_turn(&self, input: TurnInput) -> Result<EventStream, ProviderError> {
+        let stopped = Arc::new(Notify::new());
         let (receiver, blocks) = {
             let mut state = self.core.lock();
             Core::check_usable(&state)?;
-            if state.turn.is_some() {
+            if state.turn.is_some() || state.preparing.is_some() {
                 return Err(ProviderError::TurnInProgress);
             }
             if input.has_images() && !self.core.capabilities.images {
@@ -1711,6 +1748,7 @@ impl AgentSession for ClaudeCodeSession {
             };
             let (sender, receiver) = mpsc::unbounded_channel();
             state.turn = Some(sender);
+            state.preparing = Some(Arc::clone(&stopped));
             state.map.set_interrupt_requested(false);
             // A turn ends without a `result` more often than it looks: a question arriving
             // OUT of turn (the interrupt then ends nothing), a lost `result` (the stream's
@@ -1721,29 +1759,62 @@ impl AgentSession for ClaudeCodeSession {
             state.map.set_ended_on_question(false);
             (receiver, blocks)
         };
+        let mut reservation = PreparingTurn {
+            core: &self.core,
+            armed: true,
+        };
         let text = input.joined_text();
         let session_context = self.session_start().await;
-        match self.before_turn(text.len()).await {
-            Ok(effort) => self.settle_effort(effort).await,
-            Err(error) => {
-                self.core.lock().turn = None;
-                return Err(error);
-            },
+        let effort = self.before_turn(text.len()).await?;
+        tokio::select! {
+            biased;
+            () = stopped.notified() => {},
+            () = self.settle_effort(effort) => {},
+        }
+        // This is the dispatch boundary: interrupt either stops us here, before any
+        // input, or takes the client lock after our write. Never send a stopped prompt.
+        let mut client = self.client.lock().await;
+        {
+            let mut state = self.core.lock();
+            if state.turn.is_none() {
+                return Ok(Box::pin(UnboundedReceiverStream::new(receiver)));
+            }
+            if state.map.interrupt_requested() {
+                let provider_session_id = state.session_id.clone();
+                state.route(AgentEvent::Done {
+                    stop_reason: crate::agent::StopReason::Interrupted,
+                    subtype: Some("interrupted".to_owned()),
+                    is_error: false,
+                    result_text: None,
+                    usage: Default::default(),
+                    cost: Default::default(),
+                    duration_ms: 0,
+                    duration_api_ms: None,
+                    num_turns: 0,
+                    model: None,
+                    provider_session_id,
+                    structured_output: None,
+                    error: None,
+                });
+                return Ok(Box::pin(UnboundedReceiverStream::new(receiver)));
+            }
+            state.preparing = None;
+            reservation.armed = false;
         }
         // Text only: the string message, unchanged. With an image: the blocks,
         // in the user's order. The `session_start` hook's context opens the first
         // message the CLI receives.
         let sent = match (blocks, &session_context) {
-            (None, None) => self.client.lock().await.send_message(text).await,
+            (None, None) => client.send_message(text).await,
             (None, Some(context)) => {
                 let text = format!("{context}\n\n{text}");
-                self.client.lock().await.send_message(text).await
+                client.send_message(text).await
             },
             (Some(mut blocks), context) => {
                 if let Some(context) = context {
                     blocks.insert(0, crate::transport::UserContentBlock::text(context.clone()));
                 }
-                self.client.lock().await.send_message_blocks(blocks).await
+                client.send_message_blocks(blocks).await
             },
         };
         if let Err(error) = sent {
@@ -1821,17 +1892,37 @@ impl AgentSession for ClaudeCodeSession {
     /// tools it is running), never to the CLI. `turn_only` leaves every process
     /// alone: background work survives the end of the turn.
     async fn interrupt(&self, scope: InterruptScope) -> Result<InterruptOutcome, ProviderError> {
-        {
+        let active = {
             let mut state = self.core.lock();
             Core::check_usable(&state)?;
-            if state.turn.is_none() {
+            let Some(turn) = state.turn.clone() else {
+                return Ok(InterruptOutcome::default());
+            };
+            state.map.set_interrupt_requested(true);
+            if let Some(stopped) = &state.preparing {
+                stopped.notify_one();
+                return Ok(InterruptOutcome {
+                    turn_interrupted: true,
+                    ..Default::default()
+                });
+            }
+            turn
+        };
+        {
+            let _client = self.client.lock().await;
+            if !self
+                .core
+                .lock()
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.same_channel(&active))
+            {
                 return Ok(InterruptOutcome::default());
             }
-            state.map.set_interrupt_requested(true);
-        }
-        if let Err(error) = self.core.write(control::interrupt()).await {
-            self.core.lock().map.set_interrupt_requested(false);
-            return Err(error);
+            if let Err(error) = self.core.write(control::interrupt()).await {
+                self.core.lock().map.set_interrupt_requested(false);
+                return Err(error);
+            }
         }
         let killed = match (scope, self.pid) {
             (InterruptScope::TurnAndTools, Some(pid)) => {

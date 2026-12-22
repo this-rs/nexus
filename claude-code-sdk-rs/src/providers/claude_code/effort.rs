@@ -81,7 +81,9 @@ pub(super) struct Exchange {
     /// `(request_id, line)`, in the order they are written.
     pub(super) requests: Vec<(String, String)>,
     /// Indexes in `requests`.
-    launch_read: Option<usize>,
+    pub(super) launch_read: Option<usize>,
+    /// Before dispatch: an abandoned exchange may already have reached the CLI.
+    was_moved: bool,
     default_write: Option<usize>,
     default_read: Option<usize>,
     write: Option<usize>,
@@ -159,6 +161,7 @@ impl EffortState {
     pub(super) fn plan(&self, directive: Option<ReasoningEffort>, model: Option<&str>) -> Plan {
         let mut exchange = Exchange {
             requested: directive.or(self.session),
+            was_moved: self.moved,
             ..Exchange::default()
         };
         let setting = match exchange.requested {
@@ -196,6 +199,31 @@ impl EffortState {
         Plan::Write(exchange)
     }
 
+    /// Remember the first reading BEFORE sending any writes. Without a readable launch
+    /// value, there is no safe way to undo a change. Treat that as a refusal.
+    /// Once the writes may leave, even an interrupted or abandoned turn owes a restore.
+    pub(super) fn begin_write(
+        &mut self,
+        exchange: &Exchange,
+        first: Option<&Value>,
+    ) -> Option<AgentEvent> {
+        if exchange.launch_read.is_some() {
+            let Some(level) = applied_effort(first)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                self.silent = first.is_none();
+                return Some(notice(exchange.requested, Verdict::Ignored));
+            };
+            self.launch = Some(Launch::Level(level.to_owned()));
+        }
+        if exchange.write.is_some() {
+            self.moved = true;
+            self.settled = None;
+        }
+        None
+    }
+
     /// Takes the answers of an exchange (`None`: not answered in time) and gives what the
     /// turn says of its effort.
     pub(super) fn settle(
@@ -212,12 +240,10 @@ impl EffortState {
         if let (Some(before), Some(default)) = (exchange.launch_read, exchange.default_read)
             && let Some(before) = applied_effort(answer(before))
             && succeeded(exchange.default_write)
-            && let Some(default) = applied_effort(answer(default))
+            && applied_effort(answer(default)) == Some(before)
         {
-            self.launch = Some(match before.as_str() {
-                Some(level) if before != default => Launch::Level(level.to_owned()),
-                _ => Launch::ModelDefault,
-            });
+            // Only a successful comparison can replace the level saved by begin_write.
+            self.launch = Some(Launch::ModelDefault);
         }
         // A line that was not answered is in the CLI's queue all the same.
         let written = |index: Option<usize>| {
@@ -237,7 +263,9 @@ impl EffortState {
         };
         match exchange.requested {
             Some(level) => {
-                self.moved |= written(exchange.write) || written(exchange.default_write);
+                self.moved = exchange.was_moved
+                    || written(exchange.write)
+                    || written(exchange.default_write);
                 self.settled = (!refused && read.is_some())
                     .then(|| (level, model.map(str::to_owned), verdict));
             },
@@ -362,6 +390,12 @@ mod tests {
             Plan::Nothing => None,
             Plan::Say(event) => Some(*event),
             Plan::Write(exchange) => {
+                if let Some(event) =
+                    state.begin_write(&exchange, answers.first().and_then(Option::as_ref))
+                {
+                    assert_eq!(answers.len(), 1);
+                    return (lines[..1].to_vec(), Some(event));
+                }
                 assert_eq!(exchange.requests.len(), answers.len(), "{lines:?}");
                 Some(state.settle(&exchange, model, answers))
             },
@@ -422,6 +456,19 @@ mod tests {
             &[done(), ok(json!("low"))],
         );
         assert_eq!(lines, [json!("low"), json!("read")]);
+    }
+
+    #[test]
+    fn effort_preserves_a_known_launch_when_the_default_probe_fails() {
+        for probe in [error(), None] {
+            let mut state = EffortState::default();
+            let answers = [ok(json!("high")), done(), probe, done(), ok(json!("low"))];
+            turn(&mut state, Some(ReasoningEffort::Low), OPUS, &answers);
+            assert_eq!(
+                written(&state.plan(None, OPUS)),
+                [json!("high"), json!("read")]
+            );
+        }
     }
 
     #[test]
@@ -515,7 +562,7 @@ mod tests {
     #[test]
     fn a_cli_that_refuses_is_ignored_and_has_nothing_to_undo() {
         let mut state = EffortState::default();
-        let refused = [error(), error(), error(), error(), error()];
+        let refused = [error()];
         let (_, event) = turn(&mut state, Some(ReasoningEffort::High), OPUS, &refused);
         assert_eq!(said(event).0, "reasoning_effort_ignored");
         assert_eq!(state.wait(), ANSWER_WAIT);
@@ -523,15 +570,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cli_that_does_not_answer_is_ignored_waited_for_less_and_undone_once() {
+    fn a_cli_that_does_not_answer_is_ignored_and_waited_for_less() {
         let mut state = EffortState::default();
-        let silent = [None, None, None, None, None];
+        let silent = [None];
         let (_, event) = turn(&mut state, Some(ReasoningEffort::High), OPUS, &silent);
         assert_eq!(said(event).0, "reasoning_effort_ignored");
         assert_eq!(state.wait(), ANSWER_WAIT_AFTER_TIMEOUT);
-        // The line may be read later: it is undone, once.
-        let (lines, _) = turn(&mut state, None, OPUS, &[None, None]);
-        assert_eq!(lines, [Value::Null, json!("read")]);
+        // No setting was changed before we knew what to put back.
         assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
     }
 

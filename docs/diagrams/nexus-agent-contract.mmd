@@ -2,6 +2,7 @@
 %% covers: claude-code-sdk-rs/src/agent/*.rs, docs/agent-contract.md, claude-code-sdk-rs/tests/agent_contract_snapshots.rs, claude-code-sdk-rs/tests/agent_registry.rs
 %% verified: 2026-12-22
 %% ---
+%% 2026-12-22 : Effort v13 : une valeur de lancement illisible ne peut pas être écrasée ; un refus Codex se dit par une seule notice reasoning_effort_ignored sur le tour concerné. Vérifié par claude_code_conformance et codex_conformance.
 %% 2026-12-22 : contrat v13, effort en cours de conversation — ReasoningEffort { low, medium, high, xhigh, max } ordonné ; AgentSession::set_reasoning_effort (défaut Unsupported) ; ModelInfo.supported_efforts (absent = inconnu, [] = aucun) et default_effort ; notice reasoning_effort_applied { provider, requested, applied }. Vérifié : agent_contract_snapshots (golden v13, v12 non réécrit).
 %% 178456da : contrat v12 et golden hook_points présent/absent ; lot hooks — Capabilities.hook_points (23e champ, additif, Option<HookPoints>, absent ⇒ dérivé de hooks) ; HookPoint/HookPoints/HookPointLimit et hooks_not_supported_data nomment, point par point, ce qu'un provider sert et la limite de chaque point non servi ; la notice partitionne honored/points. Matrice de parité = faux seulement.
 %% 2026-12-04 : tranche images v11 vérifiée hors réseau : image_wire_parity (rouge sans / vert avec), codex_real_schema, agent_contract_snapshots v11 ; pas de vrai tour de vision.
