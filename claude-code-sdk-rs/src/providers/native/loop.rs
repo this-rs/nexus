@@ -257,27 +257,31 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
 /// (`Capabilities::reasoning_effort` absent) the effort is said with
 /// `provider_notice { reasoning_effort_ignored }` and nothing else changes.
 async fn before_turn(core: &Core, signal: &TurnSignal, input_chars: usize) {
-    let directive = ask_before_turn(core, signal, input_chars).await;
-    let asked = directive.as_ref().and_then(|d| d.reasoning_effort);
-    settle_effort(core, asked);
-    let Some(model) = directive.and_then(|directive| directive.model) else {
-        return;
-    };
-    if model.trim().is_empty() {
-        return;
+    let directive = ask_before_turn(core, signal, input_chars)
+        .await
+        .unwrap_or_default();
+    if let Some(model) = directive
+        .model
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+    {
+        if !core.can_move_to(model) {
+            // The destination and its effort are a single decision. Keeping the current
+            // model also keeps its session effort, not the destination's override.
+            core.emit(AgentEvent::ProviderNotice {
+                kind: "model_change_refused".to_owned(),
+                data: json!({ "model": model, "reason": "cost" }),
+            });
+            settle_effort(core, &TurnDirective::none());
+            return;
+        }
+        if core.apply_model(model).await {
+            core.emit(AgentEvent::ModelChanged {
+                model: model.to_owned(),
+            });
+        }
     }
-    if !core.can_move_to(&model) {
-        // The cap would stop counting the spend: the directive is refused, the model in force
-        // stays, and the host learns why instead of seeing a silent no-op.
-        core.emit(AgentEvent::ProviderNotice {
-            kind: "model_change_refused".to_owned(),
-            data: json!({ "model": model, "reason": "cost" }),
-        });
-        return;
-    }
-    if core.apply_model(&model).await {
-        core.emit(AgentEvent::ModelChanged { model });
-    }
+    settle_effort(core, &directive);
 }
 
 /// The directive of the host's `before_turn`; `None` without a hook, or when it does not
@@ -303,7 +307,19 @@ async fn ask_before_turn(
 }
 
 /// Fixes the effort of the turn: the directive's, else the session's, else none.
-fn settle_effort(core: &Core, asked: Option<ReasoningEffort>) {
+fn settle_effort(core: &Core, directive: &TurnDirective) {
+    let asked = directive.reasoning_effort;
+    if directive.omit_reasoning_effort {
+        let omitted = {
+            let mut state = core.lock();
+            state.turn_reasoning_effort = None;
+            state.session_reasoning_effort.or(asked)
+        };
+        if let Some(level) = omitted {
+            say_ignored(core, level);
+        }
+        return;
+    }
     if !core.capabilities.reasoning_effort {
         if let Some(effort) = asked {
             say_ignored(core, effort);

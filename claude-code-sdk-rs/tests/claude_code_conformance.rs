@@ -2503,6 +2503,83 @@ async fn dropping_a_send_during_effort_releases_its_reservation_and_restores_the
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn omitted_effort_restores_launch_on_a_switch_then_resumes_the_sticky_level() {
+    struct Switch;
+    #[async_trait::async_trait]
+    impl SessionHooks for Switch {
+        async fn before_turn(
+            &self,
+            ctx: &nexus_claude::agent::TurnContext,
+        ) -> nexus_claude::agent::TurnDirective {
+            use nexus_claude::agent::TurnDirective;
+            match ctx.turn_index {
+                1 => serde_json::from_value(json!({"model":"plain","omit_reasoning_effort":true}))
+                    .unwrap(),
+                2 => TurnDirective::model("fake-claude"),
+                _ => TurnDirective::none(),
+            }
+        }
+    }
+    let (fake, provider, mut spec) =
+        stage(effort_script(json!({"launch":"low","default":"medium"}), 3));
+    spec.hooks = Some(Arc::new(Switch));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let high = applied(json!("high"), json!("high"));
+    assert_eq!(
+        effort_turn(&*session).await.as_slice(),
+        std::slice::from_ref(&high)
+    );
+    assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+    assert_eq!(effort_turn(&*session).await, [high]);
+    session.close().await.unwrap();
+    let lines = effort_lines(&fake.stdin_json());
+    assert_eq!(
+        &lines[lines.len() - 8..],
+        [
+            json!("set_model"),
+            json!("low"),
+            json!("read"),
+            json!("turn"),
+            json!("set_model"),
+            json!("high"),
+            json!("read"),
+            json!("turn"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn omitted_effort_on_the_first_turn_says_ignored_without_writing() {
+    struct Plain;
+    #[async_trait::async_trait]
+    impl SessionHooks for Plain {
+        async fn before_turn(
+            &self,
+            _: &nexus_claude::agent::TurnContext,
+        ) -> nexus_claude::agent::TurnDirective {
+            serde_json::from_value(json!({"model":"plain","omit_reasoning_effort":true})).unwrap()
+        }
+    }
+    let (fake, provider, mut spec) = stage(effort_script(json!({}), 1));
+    spec.hooks = Some(Arc::new(Plain));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+    session.close().await.unwrap();
+    assert_eq!(
+        effort_lines(&fake.stdin_json()),
+        [json!("initialize"), json!("set_model"), json!("turn")]
+    );
+}
+
 /// A directive that names a model and an effort: the model is written first, so the effort
 /// is read on the model that runs the turn.
 #[tokio::test]

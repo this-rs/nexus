@@ -584,6 +584,10 @@
     "model": null,
     "reasoning_effort": "xhigh"
   },
+  "turn_directive_without_effort": {
+    "model": "model-b",
+    "omit_reasoning_effort": true
+  },
   "turn_input": {
     "blocks": [
       {

@@ -5404,6 +5404,97 @@ mod reasoning_effort {
     }
 
     #[tokio::test]
+    async fn omitted_effort_on_a_routed_model_overrides_but_does_not_clear_the_session() {
+        struct Switch;
+        #[async_trait::async_trait]
+        impl SessionHooks for Switch {
+            async fn before_turn(&self, ctx: &TurnContext) -> TurnDirective {
+                match ctx.turn_index {
+                    1 => serde_json::from_value(
+                        json!({"model":"small","omit_reasoning_effort":true}),
+                    )
+                    .unwrap(),
+                    2 => TurnDirective::model("m"),
+                    _ => TurnDirective::none(),
+                }
+            }
+        }
+        let t = TwoModels::start(
+            vec![
+                text_reply(Some("alpha"), "ok", None, Some((100, 10))),
+                text_reply(Some("beta"), "ok", None, Some((100, 10))),
+                text_reply(Some("gamma"), "ok", None, Some((100, 10))),
+            ],
+            |_| {},
+        )
+        .await;
+        let mut spec = SessionSpec::new(t.cwd.path());
+        spec.model = Some("m".into());
+        spec.hooks = Some(Arc::new(Switch));
+        let session = t.provider.open(spec).await.unwrap();
+        session
+            .set_reasoning_effort(Some(ReasoningEffort::High))
+            .await
+            .unwrap();
+        let first = turn(&*session, "alpha").await;
+        let plain = turn(&*session, "beta").await;
+        let again = turn(&*session, "gamma").await;
+        assert_eq!(t.wire_models(), ["m", "small", "m"]);
+        assert_eq!(
+            efforts_on_the_wire(&t.server),
+            [Some("high".into()), None, Some("high".into())]
+        );
+        assert_eq!(said(&first), [("applied".into(), json!("high"))]);
+        assert_eq!(said(&plain), [("ignored".into(), Value::Null)]);
+        assert_eq!(effort_notices(&plain)[0]["reasoning_effort"], "high");
+        assert_eq!(said(&again), [("applied".into(), json!("high"))]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_model_switch_does_not_apply_its_effort_to_the_current_model() {
+        struct Unpriced;
+        #[async_trait::async_trait]
+        impl SessionHooks for Unpriced {
+            async fn before_turn(&self, ctx: &TurnContext) -> TurnDirective {
+                if ctx.turn_index == 0 {
+                    TurnDirective::model("unpriced").with_reasoning_effort(ReasoningEffort::Low)
+                } else {
+                    serde_json::from_value(json!({"model":"unpriced","omit_reasoning_effort":true}))
+                        .unwrap()
+                }
+            }
+        }
+        let h = Harness::raw(
+            vec![
+                probe_route(false),
+                models_route(128_000),
+                text_reply(None, "ok", None, Some((100, 10))),
+            ],
+            EndpointQuirks::generic(),
+            |config| config.prices = PriceTable::new().with("m", price(1000.0)),
+        )
+        .await;
+        let mut spec = h.spec();
+        spec.limits.max_cost_usd = Some(10.);
+        spec.hooks = Some(Arc::new(Unpriced));
+        let session = h.open(spec).await;
+        session
+            .set_reasoning_effort(Some(ReasoningEffort::High))
+            .await
+            .unwrap();
+        for prompt in ["alpha", "beta"] {
+            let events = turn(&*session, prompt).await;
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::ProviderNotice {kind,..} if kind=="model_change_refused")));
+            assert!(effort_notices(&events).is_empty());
+        }
+        assert_eq!(
+            efforts_on_the_wire(&h.server),
+            [Some("high".into()), Some("high".into())]
+        );
+        assert!(h.chat().iter().all(|body| body["model"] == "m"));
+    }
+
+    #[tokio::test]
     async fn an_instance_not_steered_by_the_effort_refuses_a_sticky_one() {
         let (_server, session, _) = session_under(EndpointQuirks::deepseek(), Arc::default()).await;
         let refused = session

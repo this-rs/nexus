@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::control;
-use crate::agent::{AgentEvent, ModelInfo, ReasoningEffort};
+use crate::agent::{AgentEvent, ModelInfo, ReasoningEffort, TurnDirective};
 
 /// How long a turn waits for the CLI to confirm its effort before it goes on without
 /// knowing. The answers take a few milliseconds; the margin is for a CLI still starting.
@@ -78,6 +78,9 @@ pub(super) struct EffortState {
 #[derive(Debug, Default)]
 pub(super) struct Exchange {
     requested: Option<ReasoningEffort>,
+    /// Session override withheld on this turn: report an omission, not a second
+    /// verdict about the internal restoration of the launch setting.
+    omitted: Option<ReasoningEffort>,
     /// `(request_id, line)`, in the order they are written.
     pub(super) requests: Vec<(String, String)>,
     /// Indexes in `requests`.
@@ -158,14 +161,24 @@ impl EffortState {
 
     /// What the turn about to start needs: `directive` is the effort of this turn alone,
     /// `model` the one it runs on.
-    pub(super) fn plan(&self, directive: Option<ReasoningEffort>, model: Option<&str>) -> Plan {
+    pub(super) fn plan(&self, directive: &TurnDirective, model: Option<&str>) -> Plan {
+        let (requested, omitted) = if directive.omit_reasoning_effort {
+            (None, self.session.or(directive.reasoning_effort))
+        } else {
+            (directive.reasoning_effort.or(self.session), None)
+        };
         let mut exchange = Exchange {
-            requested: directive.or(self.session),
+            requested,
+            omitted,
             was_moved: self.moved,
             ..Exchange::default()
         };
         let setting = match exchange.requested {
-            None if !self.moved => return Plan::Nothing,
+            None if !self.moved => {
+                return omitted.map_or(Plan::Nothing, |level| {
+                    Plan::Say(Box::new(notice(Some(level), Verdict::Ignored)))
+                });
+            },
             None => self
                 .launch
                 .as_ref()
@@ -276,7 +289,10 @@ impl EffortState {
                 self.settled = None;
             },
         }
-        notice(exchange.requested, verdict)
+        match exchange.omitted {
+            Some(level) => notice(Some(level), Verdict::Ignored),
+            None => notice(exchange.requested, verdict),
+        }
     }
 }
 
@@ -384,7 +400,8 @@ mod tests {
         model: Option<&str>,
         answers: &[Option<Value>],
     ) -> (Vec<Value>, Option<AgentEvent>) {
-        let plan = state.plan(directive, model);
+        let directive = directive.map_or_else(TurnDirective::none, TurnDirective::reasoning_effort);
+        let plan = state.plan(&directive, model);
         let lines = written(&plan);
         let said = match plan {
             Plan::Nothing => None,
@@ -416,7 +433,10 @@ mod tests {
     #[test]
     fn a_session_nobody_asks_an_effort_of_writes_nothing() {
         let state = EffortState::default();
-        assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
+        assert!(matches!(
+            state.plan(&TurnDirective::none(), OPUS),
+            Plan::Nothing
+        ));
     }
 
     #[test]
@@ -447,7 +467,10 @@ mod tests {
         let (lines, event) = turn(&mut state, None, OPUS, &[done(), ok(json!("high"))]);
         assert_eq!(lines, [json!("high"), json!("read")]);
         assert_eq!(said(event).1, json!("high"));
-        assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
+        assert!(matches!(
+            state.plan(&TurnDirective::none(), OPUS),
+            Plan::Nothing
+        ));
         // The launch value is known: the second time costs a write and a reading.
         let (lines, _) = turn(
             &mut state,
@@ -465,7 +488,7 @@ mod tests {
             let answers = [ok(json!("high")), done(), probe, done(), ok(json!("low"))];
             turn(&mut state, Some(ReasoningEffort::Low), OPUS, &answers);
             assert_eq!(
-                written(&state.plan(None, OPUS)),
+                written(&state.plan(&TurnDirective::none(), OPUS)),
                 [json!("high"), json!("read")]
             );
         }
@@ -497,7 +520,7 @@ mod tests {
         );
         assert_eq!(lines, [json!("low"), json!("read")]);
         assert_eq!(
-            written(&state.plan(None, OPUS)),
+            written(&state.plan(&TurnDirective::none(), OPUS)),
             [json!("max"), json!("read")]
         );
     }
@@ -508,17 +531,26 @@ mod tests {
         state.session = Some(ReasoningEffort::High);
         let high = [done(), ok(json!("high"))];
         assert_eq!(turn(&mut state, None, OPUS, &high).0[0], json!("high"));
-        assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
+        assert!(matches!(
+            state.plan(&TurnDirective::none(), OPUS),
+            Plan::Nothing
+        ));
         // The same level asked by a directive changes nothing.
         assert!(matches!(
-            state.plan(Some(ReasoningEffort::High), OPUS),
+            state.plan(
+                &TurnDirective::reasoning_effort(ReasoningEffort::High),
+                OPUS
+            ),
             Plan::Nothing
         ));
         let low = [done(), ok(json!("low"))];
         turn(&mut state, Some(ReasoningEffort::Low), OPUS, &low);
         assert_eq!(turn(&mut state, None, OPUS, &high).0[0], json!("high"));
         state.session = None;
-        assert_eq!(written(&state.plan(None, OPUS))[0], json!("medium"));
+        assert_eq!(
+            written(&state.plan(&TurnDirective::none(), OPUS))[0],
+            json!("medium")
+        );
     }
 
     #[test]
@@ -566,7 +598,10 @@ mod tests {
         let (_, event) = turn(&mut state, Some(ReasoningEffort::High), OPUS, &refused);
         assert_eq!(said(event).0, "reasoning_effort_ignored");
         assert_eq!(state.wait(), ANSWER_WAIT);
-        assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
+        assert!(matches!(
+            state.plan(&TurnDirective::none(), OPUS),
+            Plan::Nothing
+        ));
     }
 
     #[test]
@@ -577,7 +612,10 @@ mod tests {
         assert_eq!(said(event).0, "reasoning_effort_ignored");
         assert_eq!(state.wait(), ANSWER_WAIT_AFTER_TIMEOUT);
         // No setting was changed before we knew what to put back.
-        assert!(matches!(state.plan(None, OPUS), Plan::Nothing));
+        assert!(matches!(
+            state.plan(&TurnDirective::none(), OPUS),
+            Plan::Nothing
+        ));
     }
 
     #[test]

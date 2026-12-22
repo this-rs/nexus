@@ -198,7 +198,8 @@ pub struct SessionSpec {
                          RequireConsent { subject: String, reason: String } }
   pub struct TurnContext { turn_index: u32, current_model: String, input_chars: usize,
                            context_tokens: Option<u64>, tokens_spent: u64, usd_spent: Option<f64> }
-  pub struct TurnDirective { model: Option<String> }   // TurnDirective::model(m) / ::none()
+  pub struct TurnDirective { model: Option<String>, reasoning_effort: Option<ReasoningEffort>,
+                             omit_reasoning_effort: bool }   // v13 : false si absent
   pub struct CompactionDirective { model: Option<String> }   // v8 : CompactionDirective::model(m) / ::none()
   ```
   **`RequireConsent` (N23b)** : le hook ne décide pas à la place d'un humain : il nomme le **sujet** de
@@ -227,7 +228,7 @@ pub struct SessionSpec {
   **Effort de raisonnement (contrat v10)** : la même directive peut porter `reasoning_effort: low | medium |
   high` (`TurnDirective::with_reasoning_effort`, `ReasoningEffort`, serde `snake_case`) : combien le modèle
   doit réfléchir sur CE tour. À la différence du modèle, qui reste actif pour les tours suivants, l'effort
-  vaut pour le tour demandé et rien après : une directive qui n'en dit rien envoie la `thinking` configurée de
+  vaut pour le tour demandé et rien après : sans effort de session, une directive muette envoie la `thinking` de
   l'instance, octet pour octet comme avant. Honoré seulement si `Capabilities::reasoning_effort` ; sinon dit
   par `provider_notice { kind: "reasoning_effort_ignored", data: { provider, reasoning_effort, capability:
   "reasoning_effort" } }` et le tour court tel quel, jamais une erreur. Natif : Messages API →
@@ -242,6 +243,14 @@ pub struct SessionSpec {
   medium | high | xhigh | max`. `AgentSession::set_reasoning_effort(Option<_>)` pose l'effort de la SESSION :
   il vaut dès le tour suivant et jusqu'au prochain appel. L'ordre de décision d'un tour est directive de ce
   tour, sinon effort de la session, sinon valeur de lancement ; une directive est donc défaite au tour d'après.
+  Pour un modèle qui ne prend aucun effort, `TurnDirective::model(m).without_reasoning_effort()`
+  pose `omit_reasoning_effort: true` (omis si faux). Cette omission explicite prime même si le fil porte
+  aussi un niveau. Elle rétablit le réglage de lancement si nécessaire (Claude Code) ou n'envoie aucune
+  surcharge (natif). Si elle écarte un effort de session, le tour le dit une seule fois par
+  `reasoning_effort_ignored`, sans annoncer le rétablissement par `reasoning_effort_applied`. Le choix de
+  session subsiste pour le tour suivant. `with_reasoning_effort(level)` annule l'omission sur la directive.
+  Si le plafond de coût natif refuse le modèle, son effort ou son omission sont refusés avec lui :
+  le modèle courant garde le choix de session.
   Un changement est dit une fois, en tête du tour, par `provider_notice { kind: "reasoning_effort_applied",
   data: { provider, requested, applied } }` : `requested` est `null` au retour à la valeur de lancement ;
   `applied` est le niveau RELU auprès du moteur, `null` quand le moteur ne le dit pas. Ce qui n'a pas pris est
@@ -1558,7 +1567,8 @@ Ces preuves ne mesurent ni Windows, ni SSH, ni le raccordement du backend.
   v11 reste conservé, déjà publié et épinglé par le backend ; le lot hooks ne le réécrit pas.
   **v13** = v12 + les niveaux `xhigh` et `max` de `ReasoningEffort`, `ModelInfo::supported_efforts` et
   `ModelInfo::default_effort` (optionnels, omis quand inconnus), la méthode à défaut
-  `AgentSession::set_reasoning_effort` et la notice `reasoning_effort_applied`. Scénario de conformité
+  `AgentSession::set_reasoning_effort`, `TurnDirective::omit_reasoning_effort` (optionnel sur le fil)
+  et la notice `reasoning_effort_applied`. Scénario de conformité
   `changement_effort` (27 scénarios). Claude Code et Codex déclarent `reasoning_effort`. Le golden v12, publié,
   n'est pas réécrit.
   Le fichier

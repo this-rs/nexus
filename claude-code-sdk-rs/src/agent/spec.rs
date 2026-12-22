@@ -718,6 +718,11 @@ pub struct TurnDirective {
     /// (`AgentSession::set_reasoning_effort`), else to what the session was launched with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Ignore the session effort on this turn alone, e.g. after routing to a model
+    /// that takes none. Unlike an absent `reasoning_effort`, this does not inherit.
+    /// Wins if a wire peer sends both fields (contract v13).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub omit_reasoning_effort: bool,
 }
 
 impl TurnDirective {
@@ -730,7 +735,7 @@ impl TurnDirective {
     pub fn model(model: impl Into<String>) -> Self {
         Self {
             model: Some(model.into()),
-            reasoning_effort: None,
+            ..Self::default()
         }
     }
 
@@ -742,6 +747,15 @@ impl TurnDirective {
     /// The same directive, asking `effort` of the turn.
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
+        self.omit_reasoning_effort = false;
+        self
+    }
+
+    /// Run this turn without a reasoning effort override. Restore the launch setting
+    /// if needed, but keep the session choice for subsequent turns (contract v13).
+    pub fn without_reasoning_effort(mut self) -> Self {
+        self.reasoning_effort = None;
+        self.omit_reasoning_effort = true;
         self
     }
 }
@@ -1146,6 +1160,20 @@ mod tests {
     }
 
     #[test]
+    fn omitted_effort_is_distinct_from_inheriting_the_session() {
+        let wire = serde_json::json!({"model":"plain", "omit_reasoning_effort":true});
+        let omitted: TurnDirective = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&omitted).unwrap(), wire);
+        assert_ne!(omitted, TurnDirective::model("plain"));
+        let explicit = TurnDirective::model("plain").with_reasoning_effort(ReasoningEffort::High);
+        assert_eq!(explicit.clone().without_reasoning_effort(), omitted);
+        assert_eq!(
+            omitted.with_reasoning_effort(ReasoningEffort::High),
+            explicit
+        );
+    }
+
+    #[test]
     fn a_turn_directive_round_trips_with_its_effort_and_without() {
         let directive = TurnDirective::model("m").with_reasoning_effort(ReasoningEffort::High);
         let json = serde_json::to_value(&directive).unwrap();
@@ -1162,6 +1190,7 @@ mod tests {
             TurnDirective {
                 model: None,
                 reasoning_effort: Some(ReasoningEffort::Low),
+                omit_reasoning_effort: false,
             }
         );
         assert_eq!(

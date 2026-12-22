@@ -366,6 +366,7 @@ fn current_snapshot() -> Value {
         "model_info_unknown_effort": ModelInfo::new("model-c"),
         "reasoning_efforts": ReasoningEffort::ALL,
         "turn_directive": TurnDirective::reasoning_effort(ReasoningEffort::Xhigh),
+        "turn_directive_without_effort": TurnDirective::model("model-b").without_reasoning_effort(),
         "turn_input": TurnInput::text("hello"),
         // A snapshot entry only: the shape was already part of contract v2 (the
         // registry has always serialised it), the fixture just never froze it.

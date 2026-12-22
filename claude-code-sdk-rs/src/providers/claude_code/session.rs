@@ -61,7 +61,7 @@ use crate::agent::{
     PermissionScope, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError, ProviderHealth,
     ProviderKind, QuestionAnswer, ReasoningEffort, ResumeToken, SessionHooks, SessionSpec,
     SessionStartInfo, StopInfo, SubagentStopInfo, TaskPhase, ToolCallInfo, ToolResultInfo,
-    TurnInput, now_ms,
+    TurnDirective, TurnInput, now_ms,
 };
 use crate::errors::SdkError;
 use crate::interactive::{InteractiveClient, dispatch_hook_from_registry};
@@ -1594,14 +1594,11 @@ impl ClaudeCodeSession {
     /// `model_changed` opens the turn. Nothing to ask, nothing said, the current
     /// model, or a hook that does not answer in time: nothing happens. Returns
     /// the effort the hook asks of this turn, for [`Self::settle_effort`].
-    async fn before_turn(
-        &self,
-        input_chars: usize,
-    ) -> Result<Option<ReasoningEffort>, ProviderError> {
+    async fn before_turn(&self, input_chars: usize) -> Result<TurnDirective, ProviderError> {
         // Whatever an earlier turn left without a `result` is not this turn's prompt.
         self.core.lock().map.begin_turn();
         let Some(hooks) = &self.hooks else {
-            return Ok(None);
+            return Ok(TurnDirective::none());
         };
         let index = self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let current = self
@@ -1620,20 +1617,20 @@ impl ClaudeCodeSession {
                     kind: "hook_timeout".to_owned(),
                     data: json!({ "provider": "claude_code", "hook": "before_turn" }),
                 });
-                return Ok(None);
+                return Ok(TurnDirective::none());
             },
         };
-        let effort = directive.reasoning_effort;
-        let Some(model) = directive.model else {
-            return Ok(effort);
-        };
-        if model.trim().is_empty() || current.as_deref() == Some(model.as_str()) {
-            return Ok(effort);
+        if let Some(model) = directive.model.as_deref()
+            && !model.trim().is_empty()
+            && current.as_deref() != Some(model)
+        {
+            self.core.write(control::set_model(model)).await?;
+            *self.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(model.to_owned());
+            self.core.emit(AgentEvent::ModelChanged {
+                model: model.to_owned(),
+            });
         }
-        self.core.write(control::set_model(&model)).await?;
-        *self.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(model.clone());
-        self.core.emit(AgentEvent::ModelChanged { model });
-        Ok(effort)
+        Ok(directive)
     }
 
     /// Puts the CLI on the effort of the turn about to start (contract v13): the
@@ -1642,7 +1639,7 @@ impl ClaudeCodeSession {
     /// with `reasoning_effort_applied` or `reasoning_effort_ignored`. Never an error: the
     /// turn runs whatever the CLI answers, after a bounded wait. No effort was ever asked:
     /// nothing is written.
-    async fn settle_effort(&self, directive: Option<ReasoningEffort>) {
+    async fn settle_effort(&self, directive: &TurnDirective) {
         let model = self
             .model
             .lock()
@@ -1765,11 +1762,11 @@ impl AgentSession for ClaudeCodeSession {
         };
         let text = input.joined_text();
         let session_context = self.session_start().await;
-        let effort = self.before_turn(text.len()).await?;
+        let directive = self.before_turn(text.len()).await?;
         tokio::select! {
             biased;
             () = stopped.notified() => {},
-            () = self.settle_effort(effort) => {},
+            () = self.settle_effort(&directive) => {},
         }
         // This is the dispatch boundary: interrupt either stops us here, before any
         // input, or takes the client lock after our write. Never send a stopped prompt.
