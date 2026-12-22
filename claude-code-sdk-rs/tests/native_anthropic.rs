@@ -913,7 +913,7 @@ mod reasoning_effort {
         provider.open(spec).await.expect("open")
     }
 
-    fn completed(events: &[AgentEvent]) {
+    fn completed(events: &[AgentEvent], ignored: Option<ReasoningEffort>) {
         assert!(
             matches!(
                 terminal(events),
@@ -924,12 +924,26 @@ mod reasoning_effort {
             ),
             "{events:?}"
         );
-        assert!(
-            !events.iter().any(|event| matches!(
-                event,
-                AgentEvent::ProviderNotice { kind, .. } if kind == "reasoning_effort_ignored"
-            )),
-            "the endpoint applies the effort: nothing is said ignored, got {events:?}"
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderNotice { kind, data } if kind == "reasoning_effort_ignored" => {
+                    Some(data["reasoning_effort"].clone())
+                },
+                AgentEvent::ProviderNotice { kind, .. } if kind == "reasoning_effort_applied" => {
+                    assert!(
+                        ignored.is_none(),
+                        "a refused override was announced as applied"
+                    );
+                    None
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            ignored.into_iter().map(|e| json!(e)).collect::<Vec<_>>(),
+            "{events:?}"
         );
     }
 
@@ -946,11 +960,20 @@ mod reasoning_effort {
         let hooks = Arc::new(EffortHooks::default());
         let session = session_on(endpoint.clone(), hooks.clone()).await;
         *hooks.effort.lock().unwrap() = Some(ReasoningEffort::High);
-        completed(&collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await);
+        completed(
+            &collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await,
+            None,
+        );
         *hooks.effort.lock().unwrap() = None;
-        completed(&collect(session.send_turn(TurnInput::text("beta")).await.unwrap()).await);
+        completed(
+            &collect(session.send_turn(TurnInput::text("beta")).await.unwrap()).await,
+            None,
+        );
         *hooks.effort.lock().unwrap() = Some(ReasoningEffort::Low);
-        completed(&collect(session.send_turn(TurnInput::text("gamma")).await.unwrap()).await);
+        completed(
+            &collect(session.send_turn(TurnInput::text("gamma")).await.unwrap()).await,
+            None,
+        );
         let bodies = message_bodies(&server.requests());
         assert_eq!(bodies.len(), 3, "{bodies:?}");
         // `high`: 16000 of thinking under a max_tokens raised above the instance's 2000.
@@ -990,10 +1013,14 @@ mod reasoning_effort {
         let session = session_on(endpoint.clone(), hooks.clone()).await;
         *hooks.effort.lock().unwrap() = Some(ReasoningEffort::Medium);
         // The turn never fails: refused with the budget, answered without it.
-        completed(&collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await);
+        let first = collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await;
         assert!(endpoint.reasoning_effort_refused());
         // The next turn asks again: the endpoint remembers, one request, no override.
-        completed(&collect(session.send_turn(TurnInput::text("beta")).await.unwrap()).await);
+        completed(
+            &collect(session.send_turn(TurnInput::text("beta")).await.unwrap()).await,
+            Some(ReasoningEffort::Medium),
+        );
+        completed(&first, Some(ReasoningEffort::Medium));
         let bodies = message_bodies(&server.requests());
         assert_eq!(bodies.len(), 3, "{bodies:?}");
         assert_eq!(
@@ -1013,6 +1040,36 @@ mod reasoning_effort {
             unreachable!()
         };
         assert_eq!(num_turns, 1);
+    }
+
+    /// Only the second request is refused; another round in the same turn uses
+    /// the remembered fallback. The host must not receive conflicting notices.
+    #[tokio::test]
+    async fn a_late_effort_refusal_wins_once_for_the_whole_tool_loop() {
+        let server = FakeOpenAi::start(json!([
+            models_route(128_000, false),
+            tool_reply(Some("go"), &[echo("c1")], None, None),
+            status_reply(
+                Some("budget_tokens"),
+                400,
+                "invalid_request_error",
+                "thinking not supported"
+            ),
+            tool_reply(Some(TOOL_RESULT), &[echo("c2")], None, None),
+            text_reply(Some(TOOL_RESULT), "done", None, None),
+        ]));
+        let session = open_session(&server).await;
+        session
+            .set_reasoning_effort(Some(ReasoningEffort::Xhigh))
+            .await
+            .unwrap();
+        let events = collect(session.send_turn(TurnInput::text("go")).await.unwrap()).await;
+        completed(&events, Some(ReasoningEffort::Xhigh));
+        let budgets: Vec<_> = message_bodies(&server.requests())
+            .into_iter()
+            .map(|body| body["thinking"]["budget_tokens"].as_u64())
+            .collect();
+        assert_eq!(budgets, [Some(32_000), Some(32_000), None, None]);
     }
 
     /// The fallback does not depend on how the API words its refusal. An effort writes a
@@ -1038,7 +1095,10 @@ mod reasoning_effort {
         let session = session_on(endpoint.clone(), hooks.clone()).await;
         *hooks.effort.lock().unwrap() = Some(ReasoningEffort::Medium);
         // The turn completes: refused on a name of its own, answered without the effort.
-        completed(&collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await);
+        completed(
+            &collect(session.send_turn(TurnInput::text("alpha")).await.unwrap()).await,
+            Some(ReasoningEffort::Medium),
+        );
         // The retry differs from the refused request by the effort alone: its success is the
         // evidence, whatever the message named.
         assert!(endpoint.reasoning_effort_refused());

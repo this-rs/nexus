@@ -53,8 +53,8 @@ use crate::agent::{
     prompt_blocked_text, stop_hook_feedback,
 };
 use crate::model::{
-    ChatMessage, CompletionChunk, CompletionRequest, FinishReason, ImagePart, Role, ToolCallChunk,
-    WireEcho, forget_echoed_reasoning,
+    ChatMessage, CompletionChunk, CompletionRequest, EffortDispatch, FinishReason, ImagePart, Role,
+    ToolCallChunk, WireEcho, forget_echoed_reasoning,
 };
 
 /// How the body of a turn ended, before it becomes a terminal event.
@@ -98,6 +98,8 @@ struct Acc {
     api: Duration,
     requests: u32,
     prompt_tokens: Option<u64>,
+    /// One verdict for the whole tool loop. A later refusal wins over a prior send.
+    effort: EffortDispatch,
     /// Time spent waiting for a locked vault, over the whole turn (all its round trips; the
     /// cap `unlock_wait_max` is read against this total).
     unlock_waited: Duration,
@@ -125,6 +127,7 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
         api: Duration::ZERO,
         requests: 0,
         prompt_tokens: None,
+        effort: EffortDispatch::Unknown,
         unlock_waited: Duration::ZERO,
     };
     let timer = core.limits.turn_timeout_ms.map(|ms| {
@@ -221,6 +224,17 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
             data: budget,
         });
     }
+    // A later tool round can still refuse the effort: only now can a change be
+    // announced without contradicting an ignored notice on this same turn.
+    if let EffortDispatch::Sent(effort) = acc.effort {
+        let changed = std::mem::replace(&mut core.lock().said_reasoning_effort, effort) != effort;
+        if changed {
+            core.emit(AgentEvent::ProviderNotice {
+                kind: "reasoning_effort_applied".to_owned(),
+                data: json!({ "provider": "native", "requested": effort, "applied": null }),
+            });
+        }
+    }
     let terminal = terminal_event(&core, &signal, &model, outcome, &acc);
     core.emit(terminal);
 }
@@ -292,30 +306,25 @@ async fn ask_before_turn(
 fn settle_effort(core: &Core, asked: Option<ReasoningEffort>) {
     if !core.capabilities.reasoning_effort {
         if let Some(effort) = asked {
-            core.emit(AgentEvent::ProviderNotice {
-                kind: "reasoning_effort_ignored".to_owned(),
-                data: json!({
-                    "provider": "native",
-                    "reasoning_effort": effort,
-                    "capability": "reasoning_effort",
-                }),
-            });
+            say_ignored(core, effort);
         }
         return;
     }
-    let (effort, changed) = {
-        let mut state = core.lock();
-        let effort = asked.or(state.session_reasoning_effort);
-        state.turn_reasoning_effort = effort;
-        let changed = std::mem::replace(&mut state.said_reasoning_effort, effort) != effort;
-        (effort, changed)
-    };
-    if changed {
-        core.emit(AgentEvent::ProviderNotice {
-            kind: "reasoning_effort_applied".to_owned(),
-            data: json!({ "provider": "native", "requested": effort, "applied": null }),
-        });
-    }
+    let mut state = core.lock();
+    state.turn_reasoning_effort = asked.or(state.session_reasoning_effort);
+}
+
+fn say_ignored(core: &Core, effort: ReasoningEffort) {
+    // Re-announcing a previously used lower effort after a refusal is a change.
+    core.lock().said_reasoning_effort = None;
+    core.emit(AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_ignored".to_owned(),
+        data: json!({
+            "provider": "native",
+            "reasoning_effort": effort,
+            "capability": "reasoning_effort",
+        }),
+    });
 }
 
 fn terminal_event(
@@ -1206,13 +1215,19 @@ async fn model_step(
     let shape = RequestShape::of(core, &request);
     let mut first_chunk: Option<Duration> = None;
     let mut step = Step::default();
-    let opened = tokio::select! {
-        opened = core.endpoint.complete(request) => opened,
+    let (opened, effort) = tokio::select! {
+        opened = core.endpoint.complete_observed(request) => opened,
         () = signal.token.cancelled() => {
             step.interrupted = true;
             return Ok(step);
         },
     };
+    if !matches!(acc.effort, EffortDispatch::Ignored(_)) && effort != EffortDispatch::Unknown {
+        acc.effort = effort;
+        if let EffortDispatch::Ignored(level) = effort {
+            say_ignored(core, level);
+        }
+    }
     let mut stream = opened?;
     // Une requête ÉMISE compte, qu'elle aboutisse ou non : un tour qui a retenté trois fois
     // a fait trois appels au modèle. Compter seulement les tentatives qui vont au bout

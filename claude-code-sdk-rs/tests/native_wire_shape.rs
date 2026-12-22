@@ -245,6 +245,91 @@ async fn every_accepted_dialect_keeps_its_shape_on_the_same_tool_round() {
     }
 }
 
+/// A refused level is reported on the turn that learned it AND on the next turn,
+/// without silencing a lower level on the same endpoint.
+#[tokio::test]
+async fn a_refused_effort_is_said_ignored_on_the_first_and_the_learned_turn() {
+    let server = FakeOpenAi::start(json!([
+        probe_route(false),
+        models_route(128_000),
+        status_reply(
+            Some("\"reasoning_effort\":\"max\""),
+            400,
+            json!({"error":{"message":"unsupported reasoning_effort","type":"invalid_request_error"}})
+        ),
+        text_reply(None, "ok", None, None),
+    ]));
+    let mut config = NativeConfig::new("native-test");
+    config.default_model = Some("m".to_owned());
+    let provider = NativeProvider::new(
+        config,
+        endpoint(server.base_url(), EndpointQuirks::generic()),
+    )
+    .with_transcript_store(Arc::new(MemoryTranscriptStore::new()));
+    let cwd = tempfile::tempdir().unwrap();
+    let session = provider.open(SessionSpec::new(cwd.path())).await.unwrap();
+    let mut notices = Vec::new();
+    for level in [
+        ReasoningEffort::Max,
+        ReasoningEffort::Max,
+        ReasoningEffort::High,
+    ] {
+        session.set_reasoning_effort(Some(level)).await.unwrap();
+        let events = collect(session.send_turn(TurnInput::text("think")).await.unwrap()).await;
+        assert!(
+            matches!(
+                terminal(&events),
+                AgentEvent::Done {
+                    stop_reason: StopReason::Completed,
+                    ..
+                }
+            ),
+            "{events:?}"
+        );
+        notices.push(
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ProviderNotice { kind, data }
+                        if kind.starts_with("reasoning_effort_") =>
+                    {
+                        Some((kind, data))
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let sent: Vec<_> = server
+        .requests_to("POST", "/v1/chat/completions")
+        .into_iter()
+        .filter(|post| !post["body"].to_string().contains("Call the ping tool now"))
+        .map(|post| post["body"]["reasoning_effort"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [json!("max"), Value::Null, Value::Null, json!("high")]
+    );
+    let ignored = vec![(
+        "reasoning_effort_ignored".to_owned(),
+        json!({
+            "provider":"native", "reasoning_effort":"max", "capability":"reasoning_effort"
+        }),
+    )];
+    assert_eq!(
+        notices[1], ignored,
+        "learned refusal; all turns: {notices:?}"
+    );
+    assert_eq!(notices[0], ignored, "initial refusal");
+    assert_eq!(
+        notices[2],
+        vec![(
+            "reasoning_effort_applied".to_owned(),
+            json!({"provider":"native", "requested":"high", "applied":null})
+        )]
+    );
+}
+
 /// Hooks whose `before_turn` asks the effort given, or nothing.
 struct EffortHooks(Option<ReasoningEffort>);
 

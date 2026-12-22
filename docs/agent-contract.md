@@ -265,8 +265,15 @@ pub struct SessionSpec {
     seul `set_reasoning_effort` agit.
     Après une reprise, la valeur de lancement est le dernier effort laissé sur le fil.
   - **Natif** : Messages API → `xhigh` = 32 000 et `max` = 62 000 jetons de réflexion ; OpenAI-compatible →
-    `"xhigh"` / `"max"` tels quels. Le refus se replie comme ci-dessus ; celui de `xhigh` ou `max` ne ferme que
-    les niveaux à partir de celui-là, `low` à `high` restent envoyés. `applied` est toujours `null`.
+    `"xhigh"` / `"max"` tels quels. Sur les deux API, un HTTP 400 avec effort déclenche un seul nouvel
+    essai sans surcharge. L’instance retient le refus si cet essai ouvre le flux ou si l’erreur nomme
+    le champ. Un refus de `xhigh` ou `max` ne ferme que les niveaux à partir de celui-là ; celui de
+    `low`, `medium` ou `high` ferme tous les niveaux. La capacité de session reste figée. L’endpoint
+    rapporte le retrait sur la requête concernée (`ModelEndpoint::complete_observed`) : le premier
+    repli et chaque tour qui redemande un niveau écarté donnent **une** notice `reasoning_effort_ignored`
+    par tour, jamais `reasoning_effort_applied` sur ce même tour. Exception à l’annonce en tête de tour :
+    un appel après un outil peut encore être refusé, donc un changement envoyé sans retrait est annoncé
+    juste avant l’événement terminal. `applied` est toujours `null` : envoyer ne prouve pas l’application.
   - **ACP** : `Unsupported`.
   **`compaction_directive` (contrat v8, N-C1)** : un hook VOISIN de `before_compaction`, appelé juste
   après lui, avec le même `CompactionInfo` (automatique ou manuelle). Sa directive peut nommer le modèle

@@ -417,6 +417,39 @@ pub struct EndpointProbe {
     pub checked_at_ms: u64,
 }
 
+/// What happened to the reasoning effort on one completion. This is local to the
+/// request: another session can teach the same endpoint a refusal concurrently.
+/// Sending a value is NOT confirmation that the model used it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EffortDispatch {
+    /// No observation, including a failure before a stream opened.
+    #[default]
+    Unknown,
+    /// The request that opened the stream carried this setting (None: no override).
+    Sent(Option<ReasoningEffort>),
+    /// The endpoint dropped the requested level, before sending or on a 400 retry.
+    Ignored(ReasoningEffort),
+}
+
+#[cfg(feature = "provider-native")]
+impl EffortDispatch {
+    /// Compare the requested field with the one on the final attempt, not the
+    /// shared refusal cache (which can change while this request is in flight).
+    fn observed(
+        requested: Option<ReasoningEffort>,
+        sent: Option<ReasoningEffort>,
+        result: Result<CompletionStream, ProviderError>,
+    ) -> (Result<CompletionStream, ProviderError>, Self) {
+        let report = match (requested, sent) {
+            (Some(level), None) => Self::Ignored(level),
+            _ if result.is_ok() => Self::Sent(sent),
+            _ => Self::Unknown,
+        };
+        (result, report)
+    }
+}
+
 /// A bare model behind an API.
 #[async_trait]
 pub trait ModelEndpoint: Send + Sync {
@@ -432,6 +465,15 @@ pub trait ModelEndpoint: Send + Sync {
     /// Starts a completion and returns its chunks.
     async fn complete(&self, request: CompletionRequest)
     -> Result<CompletionStream, ProviderError>;
+
+    /// Like [`Self::complete`], also reporting a removed effort even if the retry
+    /// itself fails. An endpoint without this observation makes no claim.
+    async fn complete_observed(
+        &self,
+        request: CompletionRequest,
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        (self.complete(request).await, EffortDispatch::Unknown)
+    }
 
     /// Tool-call probe (A30): cached per (instance, model).
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError>;
@@ -522,6 +564,12 @@ pub(crate) struct RefusedEfforts(std::sync::Mutex<Option<ReasoningEffort>>);
 
 #[cfg(feature = "provider-native")]
 impl RefusedEfforts {
+    /// The level that may go on this request. A higher level refused in another
+    /// conversation never hides a lower one.
+    pub(crate) fn filter(&self, requested: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+        requested.filter(|level| !self.refuses(*level))
+    }
+
     fn known(&self) -> std::sync::MutexGuard<'_, Option<ReasoningEffort>> {
         self.0
             .lock()

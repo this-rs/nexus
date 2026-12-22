@@ -37,7 +37,10 @@ use super::openai::{
     locked, map_reqwest, pinned_client, read_body, scrub, send_request, timeout_error,
 };
 use super::sse::SseDecoder;
-use super::{CompletionRequest, CompletionStream, EndpointProbe, ModelEndpoint, RefusedEfforts};
+use super::{
+    CompletionRequest, CompletionStream, EffortDispatch, EndpointProbe, ModelEndpoint,
+    RefusedEfforts,
+};
 use crate::agent::credentials::WipedText;
 use crate::agent::{
     ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ImageSupportSource,
@@ -396,6 +399,13 @@ impl ModelEndpoint for AnthropicEndpoint {
         true
     }
 
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, ProviderError> {
+        self.complete_observed(request).await.0
+    }
+
     /// A request that asks an effort is never allowed to fail the turn for it: ANY `400`
     /// is sent ONCE more with the configured `thinking` and without the effort, and the
     /// instance remembers when that second request is the one that works.
@@ -406,15 +416,14 @@ impl ModelEndpoint for AnthropicEndpoint {
     /// the host asked for. A thinking override is also refused for `temperature` or a
     /// forced `tool_choice`. The rule of the contract ("an effort never fails a turn")
     /// holds only if the fallback does not depend on how the API words its refusal.
-    async fn complete(
+    async fn complete_observed(
         &self,
         mut request: CompletionRequest,
-    ) -> Result<CompletionStream, ProviderError> {
-        request.reasoning_effort = request
-            .reasoning_effort
-            .filter(|effort| !self.effort_refused.refuses(*effort));
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        let requested = request.reasoning_effort;
+        request.reasoning_effort = self.effort_refused.filter(requested);
         let asked = request.reasoning_effort;
-        match self.start_once(&request).await {
+        let result = match self.start_once(&request).await {
             Err(ProviderError::InvalidRequest { detail }) if asked.is_some() => {
                 tracing::warn!(
                     instance = %self.config.instance_id,
@@ -432,7 +441,8 @@ impl ModelEndpoint for AnthropicEndpoint {
                 retried
             },
             other => other,
-        }
+        };
+        EffortDispatch::observed(requested, request.reasoning_effort, result)
     }
 
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError> {
