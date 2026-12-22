@@ -25,8 +25,8 @@ use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, CompactionDirective, CompactionInfo,
     CompactionPhase, CompactionTrigger, EventStream, HookVerdict, InputBlock, InterruptScope,
     McpServerSpec, ModelInfo, PermissionDecision, PermissionScope, PolicyMode, ProviderError,
-    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec,
-    StopReason, ToolCallInfo, ToolCategory, ToolResultInfo, TurnInput,
+    ProviderKind, QuestionAnswer, QuestionReply, ReasoningEffort, ResumeToken, SessionHooks,
+    SessionSpec, StopReason, ToolCallInfo, ToolCategory, ToolResultInfo, TurnInput,
 };
 use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
 use nexus_claude::testkit::{ConformanceTarget, Prepared, Scenario, ScenarioOutcome, run_all};
@@ -113,6 +113,7 @@ fn hook_input(event: &str, extra: Value) -> Value {
 /// Waits for the prompt of a scenario, then opens the session like the CLI.
 fn begin(scenario: Scenario) -> Transcript {
     Transcript::new()
+        .directive(json!({"op": "effort", "launch": "medium"}))
         .await_stdin_containing(scenario.prompt())
         .init("fake-session")
 }
@@ -144,6 +145,7 @@ fn transcript_for(scenario: Scenario) -> Transcript {
         Scenario::TourTexteSimple
         | Scenario::ChangementModele
         | Scenario::DirectiveModele
+        | Scenario::ChangementEffort
         | Scenario::ChangementPolitique
         | Scenario::Reprise
         | Scenario::FinUsageCout => answer(begin(scenario), "bonjour"),
@@ -2183,80 +2185,328 @@ async fn a_background_process_forked_before_the_first_reading_is_claimed_and_sto
     session.close().await.unwrap();
 }
 
-/// Hooks whose `before_turn` asks a reasoning effort and no model.
-struct EffortDirectiveHooks;
+// ---------------------------------------------------------------------------
+// The reasoning effort of a live session (contract v13)
+// ---------------------------------------------------------------------------
+
+/// Hooks whose `before_turn` asks the effort and the model set for the turn.
+#[derive(Default)]
+struct EffortHooks {
+    effort: std::sync::Mutex<Option<ReasoningEffort>>,
+    model: std::sync::Mutex<Option<String>>,
+}
+
+impl EffortHooks {
+    fn ask(&self, effort: Option<ReasoningEffort>) {
+        *self.effort.lock().unwrap() = effort;
+    }
+}
 
 #[async_trait::async_trait]
-impl nexus_claude::agent::SessionHooks for EffortDirectiveHooks {
+impl nexus_claude::agent::SessionHooks for EffortHooks {
     async fn before_turn(
         &self,
         _ctx: &nexus_claude::agent::TurnContext,
     ) -> nexus_claude::agent::TurnDirective {
-        nexus_claude::agent::TurnDirective::reasoning_effort(
-            nexus_claude::agent::ReasoningEffort::High,
-        )
+        let mut directive = nexus_claude::agent::TurnDirective::none();
+        directive.reasoning_effort = *self.effort.lock().unwrap();
+        directive.model = self.model.lock().unwrap().take();
+        directive
     }
 }
 
-/// The façade does not declare `reasoning_effort` (contract v10): the CLI's effort is set
-/// when it is spawned, no control request moves it. An effort asked is said ignored, the
-/// turn runs as it would have, and nothing is written to the CLI for it.
-#[tokio::test]
-async fn an_effort_directive_is_said_ignored_by_the_facade_and_the_turn_goes_on() {
-    let (fake, provider, mut spec) = stage(until_closed(
-        Transcript::new()
-            .await_stdin_containing("bonjour")
-            .init("fake-session")
-            .result_ok("ok"),
-    ));
-    spec.hooks = Some(Arc::new(EffortDirectiveHooks));
-    let session = open(&provider, spec).await;
-    assert!(!session.capabilities().reasoning_effort);
-    let events = read_turn(
-        session.send_turn(TurnInput::text("bonjour")).await.unwrap(),
-        |_| async {},
-    )
-    .await;
-    let ignored: Vec<&Value> = events
-        .iter()
+/// `turns` plain turns behind the directives of `first`.
+fn effort_turns(first: Transcript, turns: usize) -> Transcript {
+    let script = (0..turns).fold(first, |script, _| {
+        script
+            .await_stdin_containing(r#""type":"user""#)
+            .result_ok("ok")
+    });
+    until_closed(script)
+}
+
+fn effort_script(effort: Value, turns: usize) -> Transcript {
+    let mut directive = effort;
+    directive["op"] = json!("effort");
+    effort_turns(Transcript::new().directive(directive), turns)
+}
+
+/// Plays a turn and gives what it said of its effort: `(kind, data)`.
+async fn effort_turn(session: &dyn AgentSession) -> Vec<(String, Value)> {
+    let stream = session.send_turn(TurnInput::text("go")).await.unwrap();
+    let events = read_turn(stream, |_| async {}).await;
+    assert_eq!(stop_reason(&events), Some(StopReason::Completed));
+    events
+        .into_iter()
         .filter_map(|event| match event {
-            AgentEvent::ProviderNotice { kind, data } if kind == "reasoning_effort_ignored" => {
-                Some(data)
+            AgentEvent::ProviderNotice { kind, data } if kind.starts_with("reasoning_effort") => {
+                Some((kind, data))
             },
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn applied(requested: Value, applied: Value) -> (String, Value) {
+    (
+        "reasoning_effort_applied".to_owned(),
+        json!({"provider": "claude_code", "requested": requested, "applied": applied}),
+    )
+}
+
+fn ignored(effort: Value) -> (String, Value) {
+    (
+        "reasoning_effort_ignored".to_owned(),
+        json!({"provider": "claude_code", "reasoning_effort": effort, "capability": "reasoning_effort"}),
+    )
+}
+
+/// What the CLI read, in order: the level of each `apply_flag_settings`, `"read"`, `"turn"`,
+/// the subtype of any other control request.
+fn effort_lines(lines: &[Value]) -> Vec<Value> {
+    lines
+        .iter()
+        .map(|line| match line["request"]["subtype"].as_str() {
+            Some("apply_flag_settings") => line["request"]["settings"]["effortLevel"].clone(),
+            Some("get_settings") => json!("read"),
+            Some(other) => json!(other),
+            None => json!("turn"),
+        })
+        .collect()
+}
+
+/// A session value holds over the turns, is written once, before the input, and `None`
+/// goes back to the level of the launch, which is not the model's default here.
+#[tokio::test]
+async fn the_session_effort_is_written_before_the_input_only_when_it_changes_and_undone_to_the_launch_value()
+ {
+    let (fake, provider, spec) = stage(effort_script(
+        json!({"launch": "high", "default": "medium"}),
+        5,
+    ));
+    let session = open(&provider, spec).await;
+    assert!(session.capabilities().reasoning_effort);
+    assert!(effort_turn(&*session).await.is_empty());
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Low))
+        .await
+        .unwrap();
     assert_eq!(
-        ignored,
-        [&json!({
-            "provider": "claude_code",
-            "reasoning_effort": "high",
-            "capability": "reasoning_effort",
-        })],
-        "{events:?}"
+        effort_turn(&*session).await,
+        [applied(json!("low"), json!("low"))]
     );
-    assert!(
-        matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                stop_reason: StopReason::Completed,
-                ..
-            })
-        ),
-        "{events:?}"
+    assert!(effort_turn(&*session).await.is_empty(), "nothing changed");
+    session.set_reasoning_effort(None).await.unwrap();
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(Value::Null, json!("high"))]
     );
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::ModelChanged { .. })),
-        "{events:?}"
+    assert!(effort_turn(&*session).await.is_empty(), "undone once");
+    session.close().await.unwrap();
+    assert_eq!(
+        effort_lines(&fake.stdin_json()),
+        [
+            json!("turn"),
+            json!("read"),
+            Value::Null,
+            json!("read"),
+            json!("low"),
+            json!("read"),
+            json!("turn"),
+            json!("turn"),
+            json!("high"),
+            json!("read"),
+            json!("turn"),
+            json!("turn"),
+        ]
     );
-    // Line 0 registers the hooks (`initialize`); the input follows at once: no control
-    // request for the effort.
-    let lines = fake.wait_for_stdin_lines(2, WAIT).await;
-    assert!(
-        lines[1].contains("bonjour") && !lines[1].contains("control_request"),
+}
+
+/// A directive covers its one turn: the next one is back on the session's effort, then,
+/// without one, on the launch's.
+#[tokio::test]
+async fn a_directive_effort_covers_one_turn_and_gives_way_to_the_session_value_then_the_launch_value()
+ {
+    let hooks = Arc::new(EffortHooks::default());
+    let (_fake, provider, mut spec) = stage(effort_script(
+        json!({"launch": "xhigh", "default": "high"}),
+        4,
+    ));
+    spec.hooks = Some(hooks.clone());
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Medium))
+        .await
+        .unwrap();
+    hooks.ask(Some(ReasoningEffort::Max));
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(json!("max"), json!("max"))]
+    );
+    hooks.ask(None);
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(json!("medium"), json!("medium"))]
+    );
+    session.set_reasoning_effort(None).await.unwrap();
+    hooks.ask(Some(ReasoningEffort::Low));
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(json!("low"), json!("low"))]
+    );
+    hooks.ask(None);
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(Value::Null, json!("xhigh"))]
+    );
+    session.close().await.unwrap();
+}
+
+/// The level said is the one read back: `xhigh` on a model that stops at `high`.
+#[tokio::test]
+async fn a_level_above_the_model_is_said_at_the_level_read_back() {
+    let (_fake, provider, spec) = stage(effort_script(
+        json!({"levels": ["low", "medium", "high"]}),
+        1,
+    ));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Xhigh))
+        .await
+        .unwrap();
+    assert_eq!(
+        effort_turn(&*session).await,
+        [applied(json!("xhigh"), json!("high"))]
+    );
+    session.close().await.unwrap();
+}
+
+/// A CLI too old to know the request, and a model without effort: said ignored, the turn
+/// runs.
+#[tokio::test]
+async fn an_effort_the_cli_or_the_model_does_not_take_is_said_ignored_and_the_turn_runs() {
+    for effort in [json!({"mode": "error"}), json!({"levels": []})] {
+        let (_fake, provider, mut spec) = stage(effort_script(effort, 1));
+        let hooks = Arc::new(EffortHooks::default());
+        hooks.ask(Some(ReasoningEffort::High));
+        spec.hooks = Some(hooks);
+        let session = open(&provider, spec).await;
+        assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+        session.close().await.unwrap();
+    }
+}
+
+/// A CLI that never answers costs a bounded wait, once; the turn runs.
+#[tokio::test]
+async fn a_cli_that_never_answers_delays_the_turn_by_a_bounded_wait_and_less_the_next_time() {
+    let (_fake, provider, spec) = stage(effort_script(json!({"mode": "silent"}), 2));
+    let session = open(&provider, spec).await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+    assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+    let again = std::time::Instant::now();
+    assert_eq!(effort_turn(&*session).await, [ignored(json!("high"))]);
+    assert!(again.elapsed() < Duration::from_millis(1_800), "shorter");
+    session.close().await.unwrap();
+}
+
+/// A directive that names a model and an effort: the model is written first, so the effort
+/// is read on the model that runs the turn.
+#[tokio::test]
+async fn an_effort_is_written_after_the_model_of_the_same_directive() {
+    let (fake, provider, mut spec) = stage(effort_script(json!({}), 1));
+    let hooks = Arc::new(EffortHooks::default());
+    hooks.ask(Some(ReasoningEffort::Low));
+    *hooks.model.lock().unwrap() = Some("other".to_owned());
+    spec.hooks = Some(hooks);
+    let session = open(&provider, spec).await;
+    assert_eq!(effort_turn(&*session).await.len(), 1);
+    session.close().await.unwrap();
+    let lines = effort_lines(&fake.stdin_json());
+    assert_eq!(
+        lines[..3],
+        [json!("initialize"), json!("set_model"), json!("read")],
         "{lines:?}"
     );
+    assert_eq!(lines.last(), Some(&json!("turn")));
+}
+
+/// A host that asks no effort writes the bytes of contract v12, with or without hooks:
+/// the hook registration, then each input, and nothing else.
+#[tokio::test]
+async fn a_host_that_asks_no_effort_writes_the_same_bytes_as_before() {
+    const INPUT: &str = r#"{"type":"user","message":{"content":"go","role":"user"},"parent_tool_use_id":null,"session_id":"default"}"#;
+    for hooked in [false, true] {
+        let (fake, provider, mut spec) = stage(effort_script(json!({}), 2));
+        if hooked {
+            spec.hooks = Some(Arc::new(EffortHooks::default()));
+        }
+        let session = open(&provider, spec).await;
+        for _ in 0..2 {
+            assert!(effort_turn(&*session).await.is_empty());
+        }
+        session.close().await.unwrap();
+        let mut lines = fake.stdin_lines();
+        if hooked {
+            assert!(lines.remove(0).contains(r#""subtype":"initialize""#));
+        }
+        assert_eq!(lines, [INPUT, INPUT], "hooks: {hooked}");
+    }
+}
+
+/// `initialize` lists the efforts of each model: the configured catalogue is completed with
+/// them, « none » and « unknown » apart, and a model without effort loses the capability.
+#[tokio::test]
+async fn the_models_of_initialize_complete_the_catalogue_and_the_capability() {
+    let models = json!([
+        {"value": "opus", "resolvedModel": "claude-opus-4-6", "supportsEffort": true,
+         "supportedEffortLevels": ["low", "medium", "high", "max"]},
+        {"value": "claude-haiku-4-5", "resolvedModel": "claude-haiku-4-5"},
+    ]);
+    let script = Transcript::new()
+        .directive(json!({"op": "capture_hooks", "models": models}))
+        .await_stdin_containing("go")
+        .result_ok("ok");
+    let fake = until_closed(script).build();
+    let mut config = config(Some(&fake));
+    config.models = ["claude-opus-4-6[1m]", "claude-haiku-4-5", "unlisted"]
+        .map(ModelInfo::new)
+        .to_vec();
+    let provider = ClaudeCodeProvider::new(config);
+    let mut spec = SessionSpec::new(fake.dir());
+    spec.env.set = fake.options().env.into_iter().collect();
+    spec.hooks = Some(Arc::new(EffortHooks::default()));
+    let before = provider.catalog().await.unwrap();
+    assert!(before.iter().all(|model| model.supported_efforts.is_none()));
+    let session = provider.open(spec).await.unwrap();
+    assert!(effort_turn(&*session).await.is_empty());
+    let efforts: Vec<_> = provider
+        .catalog()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|model| model.supported_efforts)
+        .collect();
+    use ReasoningEffort::{High, Low, Max, Medium};
+    assert_eq!(
+        efforts,
+        [Some(vec![Low, Medium, High, Max]), Some(vec![]), None]
+    );
+    assert!(
+        provider
+            .capabilities(Some("claude-opus-4-6"))
+            .reasoning_effort
+    );
+    assert!(
+        !provider
+            .capabilities(Some("claude-haiku-4-5"))
+            .reasoning_effort
+    );
+    assert!(provider.capabilities(Some("unlisted")).reasoning_effort);
+    assert_eq!(provider.cli_models().len(), 3);
     session.close().await.unwrap();
 }

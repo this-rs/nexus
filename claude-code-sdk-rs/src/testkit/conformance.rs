@@ -215,10 +215,18 @@ pub enum Scenario {
     /// (`set_model_live: false`, hooks honoured): no `model_changed`, a
     /// `provider_notice { model_directive_ignored }` in the turn, which completes.
     /// Hooks not honoured: no `model_changed`, the turn completes.
-    /// `reasoning_effort` (v10), hooks honoured: present, the turn carries no
-    /// `reasoning_effort_ignored`; absent, the effort asked is said with
+    /// `reasoning_effort` (v10), hooks honoured: present, the turn says `high` applied
+    /// once (`reasoning_effort_applied`, v13) and never `reasoning_effort_ignored`; absent, the effort asked is said with
     /// `provider_notice { reasoning_effort_ignored }` and the turn completes all the same.
     DirectiveModele,
+    /// Stage: a session that runs one plain turn after `set_reasoning_effort` (v13).
+    ///
+    /// Checked: `set_reasoning_effort(high)` succeeds, the capabilities stay frozen, the
+    /// turn says it with exactly one `provider_notice { reasoning_effort_applied }` whose
+    /// `requested` is `high`, and completes. Fallback (`reasoning_effort: false`):
+    /// `set_reasoning_effort` answers `Unsupported { reasoning_effort }`, the turn runs
+    /// and says nothing of an effort.
+    ChangementEffort,
     /// Stage: a session that runs one plain turn after `set_policy_mode`.
     ///
     /// Checked: `set_policy_mode(auto_edits)` is `Ok` or `Unsupported`, never
@@ -307,7 +315,7 @@ pub enum Scenario {
 
 impl Scenario {
     /// Every scenario, in the order the suite runs them.
-    pub const ALL: [Scenario; 26] = [
+    pub const ALL: [Scenario; 27] = [
         Self::TourTexteSimple,
         Self::FluxDeltas,
         Self::Raisonnement,
@@ -322,6 +330,7 @@ impl Scenario {
         Self::AnnulationTache,
         Self::ChangementModele,
         Self::DirectiveModele,
+        Self::ChangementEffort,
         Self::ChangementPolitique,
         Self::Reprise,
         Self::MessageImages,
@@ -353,6 +362,7 @@ impl Scenario {
             Self::AnnulationTache => "annulation_tache",
             Self::ChangementModele => "changement_modele",
             Self::DirectiveModele => "directive_modele",
+            Self::ChangementEffort => "changement_effort",
             Self::ChangementPolitique => "changement_politique",
             Self::Reprise => "reprise",
             Self::MessageImages => "message_images",
@@ -389,6 +399,7 @@ impl Scenario {
             Self::AnnulationTourPreserve => Some("tool_cancel"),
             Self::AnnulationTache => Some("background_tasks"),
             Self::ChangementModele | Self::DirectiveModele => Some("set_model_live"),
+            Self::ChangementEffort => Some("reasoning_effort"),
             Self::Reprise => Some("resume"),
             Self::MessageImages => Some("images"),
             Self::SousAgent => Some("subagents"),
@@ -424,6 +435,7 @@ impl Scenario {
             Self::AnnulationTache => &["background_tasks"],
             Self::ChangementModele => &["set_model_live"],
             Self::DirectiveModele => &["set_model_live", "reasoning_effort", "hooks"],
+            Self::ChangementEffort => &["reasoning_effort"],
             Self::ChangementPolitique => &["sandbox"],
             Self::Reprise => &["resume"],
             Self::MessageImages => &["images", "images_source"],
@@ -657,6 +669,7 @@ async fn run_staged(target: &dyn ConformanceTarget, scenario: Scenario) -> Scena
         Scenario::AnnulationTache => annulation_tache(&mut ctx, &prepared).await,
         Scenario::ChangementModele => changement_modele(&mut ctx, &prepared).await,
         Scenario::DirectiveModele => directive_modele(&mut ctx, &prepared).await,
+        Scenario::ChangementEffort => changement_effort(&mut ctx, &prepared).await,
         Scenario::ChangementPolitique => changement_politique(&mut ctx, &prepared).await,
         Scenario::Reprise => reprise(&mut ctx, &prepared).await,
         Scenario::MessageImages => message_images(&mut ctx, &prepared).await,
@@ -2102,6 +2115,55 @@ fn is_effort_ignored_notice(event: &AgentEvent) -> bool {
     matches!(event, AgentEvent::ProviderNotice { kind, .. } if kind == "reasoning_effort_ignored")
 }
 
+/// The `requested` of every `reasoning_effort_applied` among `events`.
+fn applied_efforts(events: &[AgentEvent]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderNotice { kind, data } if kind == "reasoning_effort_applied" => {
+                Some(data["requested"].clone())
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+async fn changement_effort(ctx: &mut Ctx, prepared: &Prepared) {
+    let Some(session) = open(ctx, prepared).await else {
+        return;
+    };
+    let changed = ctx
+        .bounded(
+            "set_reasoning_effort()",
+            session.set_reasoning_effort(Some(ReasoningEffort::High)),
+        )
+        .await;
+    if ctx.caps.reasoning_effort {
+        ctx.expect_ok("set_reasoning_effort()", changed);
+        if session.capabilities() != &ctx.caps {
+            ctx.fail(
+                "set_reasoning_effort() changed the session's capabilities: the snapshot is frozen at opening",
+            );
+        }
+    } else {
+        ctx.expect_unsupported("set_reasoning_effort()", &["reasoning_effort"], changed);
+    }
+    let events = plain_turn(ctx, &*session, "the turn after set_reasoning_effort()").await;
+    let applied = applied_efforts(&events);
+    if ctx.caps.reasoning_effort && applied != ["high"] {
+        ctx.fail(format!(
+            "the turn after set_reasoning_effort(high) must say it with one `provider_notice {{ reasoning_effort_applied }}` requesting `high`, got {applied:?}"
+        ));
+    }
+    if !ctx.caps.reasoning_effort && !applied.is_empty() {
+        ctx.fail("`reasoning_effort` is absent: no effort can be said applied");
+    }
+    if events.iter().any(is_effort_ignored_notice) {
+        ctx.fail("no effort was accepted that could be said ignored");
+    }
+    finish(ctx, &*session).await;
+}
+
 async fn directive_modele(ctx: &mut Ctx, prepared: &Prepared) {
     let model = other_model(prepared).await;
     let hooks = Arc::new(DirectiveHooks {
@@ -2151,13 +2213,19 @@ async fn directive_modele(ctx: &mut Ctx, prepared: &Prepared) {
         }
     }
     // `reasoning_effort` (v10): the same directive asked a `high` effort. Present, the
-    // provider applied it and says nothing of it; absent, it is said ignored and the
+    // provider applied it and says it once (v13); absent, it is said ignored and the
     // turn ran all the same (a plain turn completed above).
     let effort_ignored = events.iter().any(is_effort_ignored_notice);
     if honoured && ctx.caps.reasoning_effort && effort_ignored {
         ctx.fail(
             "`reasoning_effort` is declared but the effort of the directive was said to be ignored",
         );
+    }
+    let applied = applied_efforts(&events);
+    if honoured && ctx.caps.reasoning_effort && applied != ["high"] {
+        ctx.fail(format!(
+            "`reasoning_effort` is declared: the `high` of the directive must be said by one `reasoning_effort_applied`, got {applied:?}"
+        ));
     }
     if honoured && !ctx.caps.reasoning_effort && !effort_ignored {
         ctx.fail(
@@ -3058,7 +3126,7 @@ fn scenario_script(caps: &Capabilities, scenario: Scenario) -> Script {
             turn.extend([answer(), done()]);
             script.turns.push(turn);
         },
-        Scenario::ChangementModele | Scenario::DirectiveModele => {
+        Scenario::ChangementModele | Scenario::DirectiveModele | Scenario::ChangementEffort => {
             let mut default = ModelInfo::new(SCRIPTED_MODEL);
             default.is_default = true;
             script.models = vec![default, ModelInfo::new("scripted-model-b")];

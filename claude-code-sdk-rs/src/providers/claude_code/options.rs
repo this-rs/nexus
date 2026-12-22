@@ -133,15 +133,16 @@ impl ClaudeCodeConfig {
         capabilities.images = true;
         capabilities.images_source = ImageSupportSource::Adapter;
         capabilities.tools = true;
-        capabilities.context_window = model
-            .and_then(|model| self.models.iter().find(|info| info.id == model))
+        let info = model.and_then(|model| self.models.iter().find(|info| info.id == model));
+        capabilities.context_window = info
             .and_then(|info| info.context_window)
             .or(self.context_window);
         capabilities.set_model_live = true;
-        // The CLI's effort is a spawn-time knob (its settings and environment), with no
-        // control request to move it between two turns: a `before_turn` effort directive
-        // is said with `reasoning_effort_ignored` (contract v10), never applied.
-        capabilities.reasoning_effort = false;
+        // The CLI takes an effort between two turns (`apply_flag_settings`, contract v13,
+        // see `super::effort`), except on a model known to have none.
+        capabilities.reasoning_effort = info
+            .and_then(|info| info.supported_efforts.as_ref())
+            .is_none_or(|efforts| !efforts.is_empty());
         capabilities.native_question = true;
         // Cancelling signals the CLI's descendants by PID: over SSH those are on the
         // other machine, out of reach; off Unix there is neither a process table nor a
@@ -373,10 +374,8 @@ mod tests {
                 "images_source": "adapter",
                 "tools": true,
                 "set_model_live": true,
-                // v10: the CLI's effort is a launch setting — no control request moves it, so a
-                // directive is answered with `provider_notice { reasoning_effort_ignored }` and
-                // the turn runs as it would have (docs/agent-contract.md, claude-code column).
-                "reasoning_effort": false,
+                // v13: `apply_flag_settings` moves the CLI's effort between two turns.
+                "reasoning_effort": true,
                 "native_question": true,
                 "tool_cancel": cfg!(unix),
                 "background_tasks": true,

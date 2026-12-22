@@ -5351,4 +5351,67 @@ mod reasoning_effort {
         assert!(effort_notices(&events).is_empty(), "{events:?}");
         assert_eq!(efforts_on_the_wire(&server), [None, None]);
     }
+
+    /// The kind and the level of every effort notice of a turn.
+    fn said(events: &[AgentEvent]) -> Vec<(String, Value)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderNotice { kind, data } => {
+                    let kind = kind.strip_prefix("reasoning_effort_")?.to_owned();
+                    assert_eq!(data["applied"], Value::Null, "an endpoint does not say it");
+                    Some((kind, data["requested"].clone()))
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `set_reasoning_effort` (contract v13) holds for every turn, gives way to the
+    /// directive of one turn, comes back after it, and is said only when it changes.
+    #[tokio::test]
+    async fn the_effort_of_the_session_holds_and_a_directive_overrides_one_turn() {
+        let hooks = Arc::new(EffortHooks::default());
+        let (server, session, _) = session_under(EndpointQuirks::generic(), hooks.clone()).await;
+        let applied = |level: &str| vec![("applied".to_owned(), json!(level))];
+        session
+            .set_reasoning_effort(Some(ReasoningEffort::Xhigh))
+            .await
+            .expect("declared");
+        assert_eq!(said(&turn(&*session, "alpha").await), applied("xhigh"));
+        assert!(said(&turn(&*session, "alpha").await).is_empty());
+        *hooks.effort.lock().unwrap() = Some(ReasoningEffort::Low);
+        assert_eq!(said(&turn(&*session, "alpha").await), applied("low"));
+        *hooks.effort.lock().unwrap() = None;
+        assert_eq!(said(&turn(&*session, "alpha").await), applied("xhigh"));
+        session.set_reasoning_effort(None).await.expect("back");
+        assert_eq!(
+            said(&turn(&*session, "alpha").await),
+            [("applied".to_owned(), Value::Null)]
+        );
+        let sent = efforts_on_the_wire(&server);
+        let sent: Vec<Option<&str>> = sent.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            sent,
+            [
+                Some("xhigh"),
+                Some("xhigh"),
+                Some("low"),
+                Some("xhigh"),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_not_steered_by_the_effort_refuses_a_sticky_one() {
+        let (_server, session, _) = session_under(EndpointQuirks::deepseek(), Arc::default()).await;
+        let refused = session
+            .set_reasoning_effort(Some(ReasoningEffort::High))
+            .await;
+        assert!(
+            matches!(refused, Err(ProviderError::Unsupported { .. })),
+            "{refused:?}"
+        );
+    }
 }

@@ -47,10 +47,10 @@ use super::tools::{ToolEntry, ToolRegistry};
 use crate::agent::{
     AgentEvent, CompactOutcome, CompactionInfo, CompactionPhase, CompactionTrigger, Cost,
     CostBasis, DeltaKind, HookReply, HookVerdict, InputBlock, ModelUsage, NotificationInfo,
-    PermissionDecision, PolicyDecision, PromptInfo, ProviderError, QuestionReply,
+    PermissionDecision, PolicyDecision, PromptInfo, ProviderError, QuestionReply, ReasoningEffort,
     STOP_HOOK_BLOCK_CAP, SessionStartInfo, StopInfo, StopReason, SubagentStopInfo, ToolCallInfo,
-    ToolCategory, ToolOutput, ToolResultInfo, TurnContext, TurnInput, Usage, prompt_blocked_text,
-    stop_hook_feedback,
+    ToolCategory, ToolOutput, ToolResultInfo, TurnContext, TurnDirective, TurnInput, Usage,
+    prompt_blocked_text, stop_hook_feedback,
 };
 use crate::model::{
     ChatMessage, CompletionChunk, CompletionRequest, FinishReason, ImagePart, Role, ToolCallChunk,
@@ -236,40 +236,16 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
 ///
 /// The directive may also ask how hard the model thinks on THIS turn (contract v10):
 /// kept for the requests of the turn alone (`State::turn_reasoning_effort`, reset here
-/// at every turn), unlike the model, which stays active. On an endpoint that cannot
-/// write it (`Capabilities::reasoning_effort` absent) the effort is said with
+/// at every turn), unlike the model, which stays active. Without one the turn takes the
+/// session's (`set_reasoning_effort`, contract v13); a change is said with
+/// `provider_notice { reasoning_effort_applied }`, whose `applied` is `null`: a model
+/// endpoint does not say at which effort it answered. On an endpoint that cannot write it
+/// (`Capabilities::reasoning_effort` absent) the effort is said with
 /// `provider_notice { reasoning_effort_ignored }` and nothing else changes.
 async fn before_turn(core: &Core, signal: &TurnSignal, input_chars: usize) {
-    core.lock().turn_reasoning_effort = None;
-    let Some(hooks) = &core.hooks else {
-        return;
-    };
-    let ctx = {
-        let mut state = core.lock();
-        let index = state.turn_index;
-        state.turn_index += 1;
-        let mut ctx = TurnContext::new(index, state.model.clone());
-        ctx.input_chars = input_chars;
-        ctx.context_tokens = state.last_prompt_tokens;
-        ctx.tokens_spent = state.tokens_spent;
-        ctx.usd_spent = (state.active_cost != CostBasis::Unknown).then_some(state.usd_spent);
-        ctx
-    };
-    let directive = hook_call(core, signal, "before_turn", hooks.before_turn(&ctx)).await;
-    if let Some(effort) = directive.as_ref().and_then(|d| d.reasoning_effort) {
-        if core.capabilities.reasoning_effort {
-            core.lock().turn_reasoning_effort = Some(effort);
-        } else {
-            core.emit(AgentEvent::ProviderNotice {
-                kind: "reasoning_effort_ignored".to_owned(),
-                data: json!({
-                    "provider": "native",
-                    "reasoning_effort": effort,
-                    "capability": "reasoning_effort",
-                }),
-            });
-        }
-    }
+    let directive = ask_before_turn(core, signal, input_chars).await;
+    let asked = directive.as_ref().and_then(|d| d.reasoning_effort);
+    settle_effort(core, asked);
     let Some(model) = directive.and_then(|directive| directive.model) else {
         return;
     };
@@ -287,6 +263,58 @@ async fn before_turn(core: &Core, signal: &TurnSignal, input_chars: usize) {
     }
     if core.apply_model(&model).await {
         core.emit(AgentEvent::ModelChanged { model });
+    }
+}
+
+/// The directive of the host's `before_turn`; `None` without a hook, or when it does not
+/// answer in time.
+async fn ask_before_turn(
+    core: &Core,
+    signal: &TurnSignal,
+    input_chars: usize,
+) -> Option<TurnDirective> {
+    let hooks = core.hooks.as_ref()?;
+    let ctx = {
+        let mut state = core.lock();
+        let index = state.turn_index;
+        state.turn_index += 1;
+        let mut ctx = TurnContext::new(index, state.model.clone());
+        ctx.input_chars = input_chars;
+        ctx.context_tokens = state.last_prompt_tokens;
+        ctx.tokens_spent = state.tokens_spent;
+        ctx.usd_spent = (state.active_cost != CostBasis::Unknown).then_some(state.usd_spent);
+        ctx
+    };
+    hook_call(core, signal, "before_turn", hooks.before_turn(&ctx)).await
+}
+
+/// Fixes the effort of the turn: the directive's, else the session's, else none.
+fn settle_effort(core: &Core, asked: Option<ReasoningEffort>) {
+    if !core.capabilities.reasoning_effort {
+        if let Some(effort) = asked {
+            core.emit(AgentEvent::ProviderNotice {
+                kind: "reasoning_effort_ignored".to_owned(),
+                data: json!({
+                    "provider": "native",
+                    "reasoning_effort": effort,
+                    "capability": "reasoning_effort",
+                }),
+            });
+        }
+        return;
+    }
+    let (effort, changed) = {
+        let mut state = core.lock();
+        let effort = asked.or(state.session_reasoning_effort);
+        state.turn_reasoning_effort = effort;
+        let changed = std::mem::replace(&mut state.said_reasoning_effort, effort) != effort;
+        (effort, changed)
+    };
+    if changed {
+        core.emit(AgentEvent::ProviderNotice {
+            kind: "reasoning_effort_applied".to_owned(),
+            data: json!({ "provider": "native", "requested": effort, "applied": null }),
+        });
     }
 }
 

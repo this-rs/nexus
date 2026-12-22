@@ -38,13 +38,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, warn};
 
 use super::cancel;
 use super::control::{self, InboundControl, PermissionRequest};
+use super::effort::{EffortState, Plan, launch_effort, models_of_initialize};
 use super::input;
 use super::map_events::{MapState, compaction_trigger, map_message, permission_event};
 use super::options::{ClaudeCodeConfig, build_options, ignored_extension_keys};
@@ -58,8 +59,9 @@ use crate::agent::{
     Capabilities, CompactionInfo, CompactionPhase, CostBasis, EventStream, HealthStatus, HookReply,
     HookVerdict, InterruptOutcome, InterruptScope, ModelInfo, NotificationInfo, PermissionDecision,
     PermissionScope, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError, ProviderHealth,
-    ProviderKind, QuestionAnswer, ResumeToken, SessionHooks, SessionSpec, SessionStartInfo,
-    StopInfo, SubagentStopInfo, TaskPhase, ToolCallInfo, ToolResultInfo, TurnInput, now_ms,
+    ProviderKind, QuestionAnswer, ReasoningEffort, ResumeToken, SessionHooks, SessionSpec,
+    SessionStartInfo, StopInfo, SubagentStopInfo, TaskPhase, ToolCallInfo, ToolResultInfo,
+    TurnInput, now_ms,
 };
 use crate::errors::SdkError;
 use crate::interactive::{InteractiveClient, dispatch_hook_from_registry};
@@ -103,7 +105,13 @@ type MessageStream = Pin<Box<dyn Stream<Item = Result<Message, SdkError>> + Send
 pub struct ClaudeCodeProvider {
     config: ClaudeCodeConfig,
     factory: Option<ClientFactory>,
+    /// What the CLI said of its models, learned from the sessions opened so far.
+    cli_models: CliModels,
 }
+
+/// The models of the last `initialize` answer, shared by the clones of a provider and its
+/// sessions.
+type CliModels = Arc<Mutex<Vec<ModelInfo>>>;
 
 impl std::fmt::Debug for ClaudeCodeProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -126,6 +134,7 @@ impl ClaudeCodeProvider {
         Self {
             config,
             factory: None,
+            cli_models: CliModels::default(),
         }
     }
 
@@ -136,6 +145,7 @@ impl ClaudeCodeProvider {
         Self {
             config,
             factory: Some(factory),
+            cli_models: CliModels::default(),
         }
     }
 
@@ -144,15 +154,45 @@ impl ClaudeCodeProvider {
         &self.config
     }
 
+    /// The models the CLI listed when a session opened, with the reasoning efforts each
+    /// takes: empty until the first session that registers hooks has been answered
+    /// (`initialize` is only sent then). Never spawns anything. [`AgentProvider::catalog`]
+    /// keeps answering the configured models, completed with what this list knows.
+    pub fn cli_models(&self) -> Vec<ModelInfo> {
+        self.cli_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The efforts the CLI said `model` takes; `None` when it said nothing of it. The
+    /// `[1m]` of a long-context variant names the same model.
+    fn cli_efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        let plain = model.strip_suffix("[1m]").unwrap_or(model);
+        let models = self
+            .cli_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        [model, plain]
+            .into_iter()
+            .find_map(|id| models.iter().find(|info| info.id == id))
+            .and_then(|info| info.supported_efforts.clone())
+    }
+
     async fn start(
         &self,
         spec: SessionSpec,
         resume: Option<String>,
     ) -> Result<Arc<dyn AgentSession>, ProviderError> {
         spec.validate()?;
-        let capabilities = self.config.capabilities(spec.model.as_deref());
+        let capabilities = self.capabilities(spec.model.as_deref());
         let mut options = build_options(&self.config, &spec, resume.as_deref())?;
-        let core = Arc::new(Core::new(capabilities, self.config.cost_basis));
+        let core = Arc::new(Core::new(
+            capabilities,
+            self.config.cost_basis,
+            Arc::clone(&self.cli_models),
+        ));
+        let effort = EffortState::new(launch_effort(&options.extra_args));
         let resumed = resume.is_some();
         if let Some(session_id) = resume {
             core.lock().session_id = Some(session_id);
@@ -203,6 +243,7 @@ impl ClaudeCodeProvider {
                     .clone()
                     .or_else(|| self.config.default_model.clone()),
             ),
+            effort: Mutex::new(effort),
             turns: std::sync::atomic::AtomicU32::new(0),
             start_hook: Mutex::new(StartHook::default()),
             resumed,
@@ -330,11 +371,25 @@ impl AgentProvider for ClaudeCodeProvider {
     }
 
     async fn catalog(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(self.config.models.clone())
+        let mut models = self.config.models.clone();
+        for info in &mut models {
+            if info.supported_efforts.is_none() {
+                info.supported_efforts = self.cli_efforts(&info.id);
+            }
+        }
+        Ok(models)
     }
 
     fn capabilities(&self, model: Option<&str>) -> Capabilities {
-        self.config.capabilities(model)
+        let mut capabilities = self.config.capabilities(model);
+        let model = model.or(self.config.default_model.as_deref());
+        if model
+            .and_then(|model| self.cli_efforts(model))
+            .is_some_and(|efforts| efforts.is_empty())
+        {
+            capabilities.reasoning_effort = false;
+        }
+        capabilities
     }
 
     async fn open(&self, spec: SessionSpec) -> Result<Arc<dyn AgentSession>, ProviderError> {
@@ -491,6 +546,10 @@ struct Core {
     /// The tasks answering `hook_callback` requests: tracked so `close` cancels
     /// a hook that never answers instead of leaking it.
     hook_tasks: Mutex<tokio::task::JoinSet<()>>,
+    /// Our own control requests whose answer somebody waits for, by request identifier.
+    awaited: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    /// Where the models of the `initialize` answer go.
+    cli_models: CliModels,
 }
 
 enum OutOfBandNext {
@@ -500,7 +559,7 @@ enum OutOfBandNext {
 }
 
 impl Core {
-    fn new(capabilities: Capabilities, cost_basis: CostBasis) -> Self {
+    fn new(capabilities: Capabilities, cost_basis: CostBasis, cli_models: CliModels) -> Self {
         Self {
             capabilities,
             state: Mutex::new(State {
@@ -527,6 +586,59 @@ impl Core {
             stdin: Mutex::new(None),
             cli_pid: Mutex::new(None),
             hook_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            awaited: Mutex::new(HashMap::new()),
+            cli_models,
+        }
+    }
+
+    fn awaited(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Value>>> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes our own control requests in order and waits for their answers, `within` for
+    /// all of them together. One entry per request: the `response` object of its answer,
+    /// `None` when none came (late, or the CLI is gone).
+    async fn ask(&self, requests: &[(String, String)], within: Duration) -> Vec<Option<Value>> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut receivers = Vec::with_capacity(requests.len());
+        for (id, line) in requests {
+            let (sender, receiver) = oneshot::channel();
+            self.awaited().insert(id.clone(), sender);
+            // A write that fails says the CLI is gone: nobody will answer, and the turn's
+            // own input is what reports it.
+            if self.write(line.clone()).await.is_err() {
+                self.awaited().remove(id);
+            }
+            receivers.push(receiver);
+        }
+        let mut answers = Vec::with_capacity(requests.len());
+        for receiver in receivers {
+            answers.push(
+                tokio::time::timeout_at(deadline, receiver)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+            );
+        }
+        let mut awaited = self.awaited();
+        for (id, _) in requests {
+            awaited.remove(id);
+        }
+        answers
+    }
+
+    /// The CLI answered one of our own requests.
+    fn on_response(&self, message: &Value) {
+        if let Some(models) = models_of_initialize(message) {
+            *self
+                .cli_models
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = models;
+        }
+        if let Some((id, response)) = control::parse_response(message)
+            && let Some(waiting) = self.awaited().remove(id)
+        {
+            let _ = waiting.send(response.clone());
         }
     }
 
@@ -832,6 +944,7 @@ impl Core {
         state.pending.clear();
         state.consent_asks.clear();
         drop(state);
+        self.awaited().clear();
         self.wake.notify_waiters();
     }
 
@@ -1018,9 +1131,9 @@ async fn on_control(
                 }
             });
         },
-        // The acknowledgement of one of our own requests, or a subtype this
-        // adapter does not handle.
-        InboundControl::Other => {},
+        // The answer to one of our own requests, or a subtype this adapter does not
+        // handle.
+        InboundControl::Other => core.on_response(&message),
     }
 }
 
@@ -1391,6 +1504,8 @@ struct ClaudeCodeSession {
     /// Model the next turn runs on, as far as this side knows: the spec's, then
     /// what `set_model` and the directives asked for.
     model: Mutex<Option<String>>,
+    /// The reasoning effort asked, and what the CLI holds (contract v13).
+    effort: Mutex<EffortState>,
     /// Turns started so far.
     turns: std::sync::atomic::AtomicU32,
     /// The `session_start` hook: asked before the first turn, its context sent with the
@@ -1471,12 +1586,16 @@ impl ClaudeCodeSession {
     /// Asks the host which model the turn runs on (`SessionHooks::before_turn`).
     /// Another model: `set_model` is written to the CLI before the input, and a
     /// `model_changed` opens the turn. Nothing to ask, nothing said, the current
-    /// model, or a hook that does not answer in time: nothing happens.
-    async fn before_turn(&self, input_chars: usize) -> Result<(), ProviderError> {
+    /// model, or a hook that does not answer in time: nothing happens. Returns
+    /// the effort the hook asks of this turn, for [`Self::settle_effort`].
+    async fn before_turn(
+        &self,
+        input_chars: usize,
+    ) -> Result<Option<ReasoningEffort>, ProviderError> {
         // Whatever an earlier turn left without a `result` is not this turn's prompt.
         self.core.lock().map.begin_turn();
         let Some(hooks) = &self.hooks else {
-            return Ok(());
+            return Ok(None);
         };
         let index = self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let current = self
@@ -1495,31 +1614,51 @@ impl ClaudeCodeSession {
                     kind: "hook_timeout".to_owned(),
                     data: json!({ "provider": "claude_code", "hook": "before_turn" }),
                 });
-                return Ok(());
+                return Ok(None);
             },
         };
-        // The CLI's effort is set when it is spawned; no control request moves it between
-        // two turns (contract v10): an effort asked is said ignored, never applied in silence.
-        if let Some(effort) = directive.reasoning_effort {
-            self.core.emit(AgentEvent::ProviderNotice {
-                kind: "reasoning_effort_ignored".to_owned(),
-                data: json!({
-                    "provider": "claude_code",
-                    "reasoning_effort": effort,
-                    "capability": "reasoning_effort",
-                }),
-            });
-        }
+        let effort = directive.reasoning_effort;
         let Some(model) = directive.model else {
-            return Ok(());
+            return Ok(effort);
         };
         if model.trim().is_empty() || current.as_deref() == Some(model.as_str()) {
-            return Ok(());
+            return Ok(effort);
         }
         self.core.write(control::set_model(&model)).await?;
         *self.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(model.clone());
         self.core.emit(AgentEvent::ModelChanged { model });
-        Ok(())
+        Ok(effort)
+    }
+
+    /// Puts the CLI on the effort of the turn about to start (contract v13): the
+    /// directive's for this turn alone, else the session's, else what the CLI was launched
+    /// with. Written before the input and only when it changes, then read back, and said
+    /// with `reasoning_effort_applied` or `reasoning_effort_ignored`. Never an error: the
+    /// turn runs whatever the CLI answers, after a bounded wait. No effort was ever asked:
+    /// nothing is written.
+    async fn settle_effort(&self, directive: Option<ReasoningEffort>) {
+        let model = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (plan, wait) = {
+            let effort = self.effort();
+            (effort.plan(directive, model.as_deref()), effort.wait())
+        };
+        match plan {
+            Plan::Nothing => {},
+            Plan::Say(event) => self.core.emit(*event),
+            Plan::Write(exchange) => {
+                let answers = self.core.ask(&exchange.requests, wait).await;
+                let event = self.effort().settle(&exchange, model.as_deref(), &answers);
+                self.core.emit(event);
+            },
+        }
+    }
+
+    fn effort(&self) -> MutexGuard<'_, EffortState> {
+        self.effort.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1584,9 +1723,12 @@ impl AgentSession for ClaudeCodeSession {
         };
         let text = input.joined_text();
         let session_context = self.session_start().await;
-        if let Err(error) = self.before_turn(text.len()).await {
-            self.core.lock().turn = None;
-            return Err(error);
+        match self.before_turn(text.len()).await {
+            Ok(effort) => self.settle_effort(effort).await,
+            Err(error) => {
+                self.core.lock().turn = None;
+                return Err(error);
+            },
         }
         // Text only: the string message, unchanged. With an image: the blocks,
         // in the user's order. The `session_start` hook's context opens the first
@@ -1796,6 +1938,17 @@ impl AgentSession for ClaudeCodeSession {
         Ok(())
     }
 
+    /// Kept, and written before the input of the next turn ([`Self::settle_effort`]):
+    /// the running one keeps its effort.
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        self.usable()?;
+        self.effort().session = effort;
+        Ok(())
+    }
+
     async fn set_policy_mode(
         &self,
         mode: PolicyMode,
@@ -1845,6 +1998,7 @@ impl AgentSession for ClaudeCodeSession {
             state.closed = true;
             state.pending.clear();
         }
+        self.core.awaited().clear();
         self.core.wake.notify_waiters();
         self.core.shutdown.notify_one();
         // A hook still waiting on the host dies with the session.
@@ -1877,6 +2031,7 @@ mod tests {
         Arc::new(Core::new(
             ClaudeCodeConfig::default().capabilities(None),
             CostBasis::Reported,
+            CliModels::default(),
         ))
     }
 
@@ -2032,7 +2187,11 @@ mod tests {
         // A core declaring the capability absent (§5 fallback).
         let mut capabilities = ClaudeCodeConfig::default().capabilities(None);
         capabilities.background_tasks = false;
-        let core = Arc::new(Core::new(capabilities, CostBasis::Reported));
+        let core = Arc::new(Core::new(
+            capabilities,
+            CostBasis::Reported,
+            CliModels::default(),
+        ));
         assert!(!core.capabilities.background_tasks);
         for subtype in ["task_started", "background_tasks_changed"] {
             core.on_message(&Message::System {
@@ -2375,7 +2534,11 @@ mod tests {
     async fn nobody_to_ask_means_a_refusal_and_never_a_silent_allow() {
         let mut capabilities = ClaudeCodeConfig::default().capabilities(None);
         capabilities.interactive_permissions = false;
-        let core = Arc::new(Core::new(capabilities, CostBasis::Reported));
+        let core = Arc::new(Core::new(
+            capabilities,
+            CostBasis::Reported,
+            CliModels::default(),
+        ));
         let (decision, reason) = pre_tool_reply(&core).await;
         assert_eq!(decision.as_deref(), Some("deny"), "fail closed");
         assert!(reason.is_some(), "the model reads why");

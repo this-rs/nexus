@@ -105,6 +105,26 @@ fn ids(models: &[nexus_claude::agent::ModelInfo]) -> Vec<&str> {
     models.iter().map(|m| m.id.as_str()).collect()
 }
 
+/// `model/list` gives the efforts of each model (0.174.0 schema); a model listed without
+/// the field, and one that was not listed, are unknown.
+#[tokio::test]
+async fn the_catalogue_carries_the_efforts_codex_lists() {
+    use nexus_claude::agent::ReasoningEffort::{High, Low, Medium};
+    const LISTING: &str = r#"
+{"op":"expect","method":"initialize","reply":{"userAgent":"fake_codex/0.174.0","codexHome":"/fake","platformFamily":"unix","platformOs":"linux"}}
+{"op":"expect_notification","method":"initialized"}
+{"op":"expect","method":"model/list","reply":{"data":[{"model":"gpt-default","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"high","description":""}]},{"model":"gpt-plain"}]}}
+{"op":"wait_eof"}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, _record) = provider(dir.path(), LISTING, "0.174.0");
+    let models = provider.catalog().await.unwrap();
+    let of = |id: &str| models.iter().find(|model| model.id == id).unwrap();
+    assert_eq!(of("gpt-default").supported_efforts, Some(vec![Low, High]));
+    assert_eq!(of("gpt-default").default_effort, Some(Medium));
+    assert_eq!(of("gpt-plain").supported_efforts, None);
+}
+
 #[tokio::test]
 async fn an_abandoned_listing_kills_the_app_server_and_its_children() {
     let dir = tempfile::tempdir().unwrap();

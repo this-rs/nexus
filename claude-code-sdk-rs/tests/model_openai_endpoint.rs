@@ -1620,6 +1620,37 @@ async fn a_server_that_refuses_reasoning_effort_is_asked_once_more_without_it_an
     );
 }
 
+/// A model that takes three levels refuses `max`: the request goes again without it, and
+/// `high` is still sent afterwards — the refusal of a level does not close the knob.
+#[tokio::test]
+async fn a_refused_max_does_not_take_the_other_levels_away() {
+    use nexus_claude::agent::ReasoningEffort;
+    let server = FakeOpenAi::start(json!([
+        {"method": "POST", "path": "/v1/chat/completions", "body_contains": "\"reasoning_effort\":\"max\"",
+            "status": 400, "body": {"error": {"message": "Invalid value: 'max'. Supported values are: 'low', 'medium', and 'high'. (reasoning_effort)", "type": "invalid_request_error"}}},
+        ok_reply(None, "fine"),
+    ]));
+    let endpoint = endpoint(&server, EndpointQuirks::generic());
+    for effort in [
+        ReasoningEffort::Max,
+        ReasoningEffort::Max,
+        ReasoningEffort::Xhigh,
+        ReasoningEffort::High,
+    ] {
+        text_of(&endpoint, effort_request(Some(effort)))
+            .await
+            .expect("an effort never fails a turn");
+    }
+    let sent: Vec<Option<String>> = server
+        .requests_to("POST", "/v1/chat/completions")
+        .iter()
+        .map(|post| post["body"]["reasoning_effort"].as_str().map(str::to_owned))
+        .collect();
+    let sent: Vec<Option<&str>> = sent.iter().map(Option::as_deref).collect();
+    assert_eq!(sent, [Some("max"), None, None, Some("xhigh"), Some("high")]);
+    assert!(!endpoint.reasoning_effort_refused());
+}
+
 #[tokio::test]
 async fn a_server_that_takes_reasoning_effort_gets_it_on_every_request_that_asks() {
     use nexus_claude::agent::ReasoningEffort;

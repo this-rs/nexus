@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,7 +34,7 @@ use super::sse::SseDecoder;
 use super::wire::{self, PROBE_TOOL, StreamParser};
 use super::{
     ChatMessage, CompletionChunk, CompletionRequest, CompletionStream, EndpointProbe, FinishReason,
-    ImagePart, ModelEndpoint, ToolSpec,
+    ImagePart, ModelEndpoint, RefusedEfforts, ToolSpec,
 };
 use crate::agent::credentials::WipedText;
 use crate::agent::{
@@ -143,7 +142,8 @@ pub struct OpenAiEndpoint {
     /// quirk, learned once for the life of the instance, so that no later turn pays a
     /// refused request for it. Learned the same way as the reasoning field name: from
     /// what the server answered, never configured.
-    effort_refused: AtomicBool,
+    /// `xhigh` and `max` (v13) are remembered apart, see [`RefusedEfforts`].
+    effort_refused: RefusedEfforts,
 }
 
 impl std::fmt::Debug for OpenAiEndpoint {
@@ -166,7 +166,7 @@ impl OpenAiEndpoint {
             client: Mutex::new(None),
             probes: Mutex::new(HashMap::new()),
             vision: Mutex::new(HashMap::new()),
-            effort_refused: AtomicBool::new(false),
+            effort_refused: RefusedEfforts::default(),
         }
     }
 
@@ -184,7 +184,7 @@ impl OpenAiEndpoint {
     /// Whether the server refused `reasoning_effort` once (contract v10): from then on
     /// the field is dropped from every request of this instance.
     pub fn reasoning_effort_refused(&self) -> bool {
-        self.effort_refused.load(Ordering::SeqCst)
+        self.effort_refused.all()
     }
 
     async fn prepare(&self) -> Result<(CheckedEndpoint, Client), ProviderError> {
@@ -246,9 +246,9 @@ impl OpenAiEndpoint {
         mut request: CompletionRequest,
         forced_tool: Option<&str>,
     ) -> Result<(CompletionStream, SharedField), ProviderError> {
-        if self.reasoning_effort_refused() {
-            request.reasoning_effort = None;
-        }
+        request.reasoning_effort = request
+            .reasoning_effort
+            .filter(|effort| !self.effort_refused.refuses(*effort));
         let asked = request
             .reasoning_effort
             .filter(|_| !self.config.quirks.no_reasoning_effort);
@@ -263,7 +263,7 @@ impl OpenAiEndpoint {
                 request.reasoning_effort = None;
                 let retried = self.start_once(request, forced_tool).await;
                 if retried.is_ok() || names_reasoning_effort(&detail) {
-                    self.effort_refused.store(true, Ordering::SeqCst);
+                    self.effort_refused.learn(asked);
                 }
                 retried
             },

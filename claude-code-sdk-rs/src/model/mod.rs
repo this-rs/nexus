@@ -509,3 +509,44 @@ mod tests {
         assert_eq!(plain.images_as_text(), plain);
     }
 }
+
+/// What an endpoint learned of the efforts its server refuses, for the life of the instance.
+///
+/// A refusal of `low`, `medium` or `high` closes the knob: nothing is sent any more. A
+/// refusal of `xhigh` or `max` closes only the levels from that one up: many models take
+/// the first three alone, and one conversation that asked `max` must not take `low` away
+/// from every other conversation of the instance.
+#[cfg(feature = "provider-native")]
+#[derive(Debug, Default)]
+pub(crate) struct RefusedEfforts(std::sync::Mutex<Option<ReasoningEffort>>);
+
+#[cfg(feature = "provider-native")]
+impl RefusedEfforts {
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<ReasoningEffort>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Remembers that the level was refused.
+    pub(crate) fn learn(&self, effort: Option<ReasoningEffort>) {
+        let Some(effort) = effort else { return };
+        let level = if effort > ReasoningEffort::High {
+            effort
+        } else {
+            ReasoningEffort::Low
+        };
+        let mut from = self.known();
+        *from = Some(from.map_or(level, |known| known.min(level)));
+    }
+
+    /// Whether this level is known to be refused.
+    pub(crate) fn refuses(&self, effort: ReasoningEffort) -> bool {
+        self.known().is_some_and(|from| effort >= from)
+    }
+
+    /// Whether every level is.
+    pub(crate) fn all(&self) -> bool {
+        self.refuses(ReasoningEffort::Low)
+    }
+}

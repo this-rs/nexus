@@ -59,12 +59,20 @@
 //! * `{"op":"capture_hooks"}` — consume stdin until the SDK's `initialize`
 //!   control request, remember the hook callback ids it registers (they are minted
 //!   at run time, so a transcript cannot spell them), and acknowledge it like the
-//!   real CLI. Optional: `"timeout_ms":N`, `"optional":true`.
+//!   real CLI. Optional: `"models":[{...}]` (the models its answer lists),
+//!   `"timeout_ms":N`, `"optional":true`.
 //! * `{"op":"emit_hook","event":"PreToolUse","request_id":"h1","input":{...}}` —
 //!   emit a `hook_callback` control request for the first callback id captured for
 //!   that event. Optional: `"tool_use_id":"..."`, `"await_response":true` (then
 //!   block until a stdin line containing the `request_id` arrives), `"optional":true`
 //!   (do nothing, instead of failing, when no callback was captured for the event).
+//! * `{"op":"effort","launch":"high","default":"medium"}` — from here on, answer the
+//!   effort requests like the real CLI (measured on 2.1.347), whatever the directive that
+//!   reads them: `apply_flag_settings` sets the level (`null`: `default`, an unknown level:
+//!   no change), `get_settings` reports it at `applied.effort`. `launch` is the level before
+//!   any change. Optional: `"levels":["low",...]` (the levels the model takes, the five by
+//!   default; above the last one: lowered to it, `[]`: the model has none and reads `null`),
+//!   `"mode":"error"` (a CLI too old: both are refused), `"mode":"silent"` (never answers).
 //! * `{"op":"spawn_child","program":"sleep","args":["600"]}` — start a real child
 //!   process (the fake's "tool"), kept until it exits; default `sleep 600`.
 //! * `{"op":"wait_children_exit"}` — block until every spawned child has exited
@@ -145,6 +153,7 @@ fn main() {
         default_timeout: Duration::from_millis(env_u64("FAKE_CLAUDE_STDIN_TIMEOUT_MS", 10_000)),
         hooks: BTreeMap::new(),
         children: Vec::new(),
+        effort: None,
     };
 
     match std::env::var("FAKE_CLAUDE_TRANSCRIPT") {
@@ -323,6 +332,83 @@ struct Fake {
     /// Processes started by `spawn_child`: the fake's own "tools", so a test can
     /// signal them the way it signals a real CLI's.
     children: Vec<std::process::Child>,
+    /// The scripted effort, once an `effort` directive gave one.
+    effort: Option<Effort>,
+}
+
+/// What the fake holds of its reasoning effort.
+struct Effort {
+    current: String,
+    default: String,
+    levels: Vec<String>,
+    mode: String,
+}
+
+/// The levels the CLI knows, from the lightest to the heaviest.
+const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+impl Effort {
+    fn new(d: &Value) -> Self {
+        let text = |key: &str, default: &str| {
+            d.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or(default)
+                .to_owned()
+        };
+        Self {
+            current: text("launch", &text("default", "medium")),
+            default: text("default", "medium"),
+            levels: match d.get("levels").and_then(Value::as_array) {
+                Some(levels) => levels
+                    .iter()
+                    .filter_map(|level| level.as_str().map(str::to_owned))
+                    .collect(),
+                None => EFFORT_LEVELS.map(str::to_owned).to_vec(),
+            },
+            mode: text("mode", "answer"),
+        }
+    }
+
+    /// The level the model runs at.
+    fn applied(&self) -> Value {
+        let rank = |level: &str| EFFORT_LEVELS.iter().position(|known| *known == level);
+        self.levels
+            .iter()
+            .rfind(|level| rank(level) <= rank(&self.current))
+            .map_or(Value::Null, |level| json!(level))
+    }
+
+    /// The answer to a line when it is an effort request, `Some(None)` for a silent one.
+    fn answer(&mut self, line: &str) -> Option<Option<Value>> {
+        let message: Value = serde_json::from_str(line).ok()?;
+        let request = message.get("request")?;
+        let subtype = request.get("subtype").and_then(Value::as_str)?;
+        if !matches!(subtype, "apply_flag_settings" | "get_settings") {
+            return None;
+        }
+        let mut response = json!({"subtype": "success", "request_id": message["request_id"]});
+        match self.mode.as_str() {
+            "silent" => return Some(None),
+            "error" => {
+                response["subtype"] = json!("error");
+                response["error"] =
+                    json!(format!("Unsupported control request subtype: {subtype}"));
+            },
+            _ if subtype == "get_settings" => {
+                response["response"] = json!({"applied": {"effort": self.applied()}});
+            },
+            _ => match request["settings"]["effortLevel"].as_str() {
+                None => self.current.clone_from(&self.default),
+                Some(level) if EFFORT_LEVELS.contains(&level) => {
+                    level.clone_into(&mut self.current)
+                },
+                Some(_) => {},
+            },
+        }
+        Some(Some(
+            json!({"type": "control_response", "response": response}),
+        ))
+    }
 }
 
 impl Fake {
@@ -379,6 +465,7 @@ impl Fake {
                     }
                 }
             },
+            "effort" => self.effort = Some(Effort::new(d)),
             "reply_control" => self.reply_control(d, lineno),
             "capture_hooks" => self.capture_hooks(d, lineno),
             "emit_hook" => self.emit_hook(d, lineno),
@@ -558,10 +645,13 @@ impl Fake {
                 }
             }
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
-            let response = json!({
+            let mut response = json!({
                 "type": "control_response",
                 "response": {"subtype": "success", "request_id": request_id},
             });
+            if let Some(models) = d.get("models") {
+                response["response"]["response"] = json!({"models": models});
+            }
             self.write_line(&response.to_string());
             return;
         }
@@ -608,12 +698,25 @@ impl Fake {
         }
     }
 
+    /// Answers an effort request once an `effort` directive was played; whether the line
+    /// was one.
+    fn answer_effort(&mut self, line: &str) -> bool {
+        let Some(answer) = self.effort.as_mut().and_then(|effort| effort.answer(line)) else {
+            return false;
+        };
+        if let Some(answer) = answer {
+            self.write_line(&answer.to_string());
+        }
+        true
+    }
+
     /// Pop the next stdin line, honouring `contains`, `timeout_ms` and `optional`.
     /// Returns `None` only when the directive was `optional` and gave up.
     fn next_line(&mut self, d: &Value, contains: Option<&str>, lineno: usize) -> Option<String> {
         let timeout = self.timeout(d);
         loop {
             match self.rx.recv_timeout(timeout) {
+                Ok(line) if self.answer_effort(&line) => continue,
                 Ok(line) => match contains {
                     Some(needle) if !line.contains(needle) => continue,
                     _ => return Some(line),

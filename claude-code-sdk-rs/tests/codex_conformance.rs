@@ -20,8 +20,9 @@ use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, CostBasis, CredentialRef,
     CredentialResolver, EventStream, HealthStatus, HookReply, InterruptScope, McpServerSpec,
     ModelPrice, NotificationInfo, PermissionDecision, PermissionScope, PolicyMode, PromptInfo,
-    ProviderError, ProviderKind, QuestionAnswer, ResumeToken, Secret, SessionHooks, SessionSpec,
-    SessionStartInfo, StopReason, SubagentSupport, ToolPolicy, TurnInput,
+    ProviderError, ProviderKind, QuestionAnswer, ReasoningEffort, ResumeToken, Secret,
+    SessionHooks, SessionSpec, SessionStartInfo, StopReason, SubagentSupport, ToolPolicy,
+    TurnInput,
 };
 use nexus_claude::providers::codex::wire;
 use nexus_claude::providers::codex::{
@@ -2945,4 +2946,165 @@ async fn a_cancel_never_precedes_the_turn_it_cancels() {
     assert!(cancel.is_some(), "the deferred cancel was sent: {order:?}");
     assert!(turn < cancel, "cancel before the turn: {order:?}");
     let _ = session.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// The reasoning effort (contract v13). Shapes from the 0.174.0 schema, not from a real turn.
+// ---------------------------------------------------------------------------
+
+/// A session of `turns` plain turns: the thread starts at `launch`, `model/list` answers
+/// `models`, and the first turn is refused once when `refuse` says so.
+fn effort_transcript(launch: Value, models: Value, turns: usize, refuse: bool) -> String {
+    let mut lines = vec![
+        json!({"op": "expect", "method": "initialize", "reply": {"userAgent": "fake_codex/0.174.0", "codexHome": "/fake", "platformFamily": "unix", "platformOs": "macos"}}),
+        json!({"op": "expect_notification", "method": "initialized"}),
+        json!({"op": "expect", "method": "thread/start", "reply": {"thread": {"id": "thr_1"}, "model": MODEL, "reasoningEffort": launch}}),
+        json!({"op": "expect", "method": "model/list", "reply": {"data": models}}),
+    ];
+    if refuse {
+        lines.push(json!({"op": "expect", "method": "turn/start", "error": {"code": -32602, "message": "unsupported effort"}}));
+    }
+    for index in 0..turns {
+        let turn = json!({"id": format!("turn_{index}"), "status": "inProgress", "items": []});
+        let mut end = turn.clone();
+        end["status"] = json!("completed");
+        lines.push(json!({"op": "expect", "method": "turn/start", "reply": {"turn": turn}}));
+        lines.push(json!({"op": "notify", "method": "turn/started", "params": {"threadId": "thr_1", "turn": turn}}));
+        lines.push(json!({"op": "notify", "method": "turn/completed", "params": {"threadId": "thr_1", "turn": end}}));
+    }
+    lines.push(json!({"op": "wait_eof"}));
+    let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+    lines.join("\n") + "\n"
+}
+
+fn effort_models(default: &str, efforts: &[&str]) -> Value {
+    let efforts: Vec<Value> = efforts
+        .iter()
+        .map(|effort| json!({"reasoningEffort": effort, "description": ""}))
+        .collect();
+    json!([{"model": MODEL, "defaultReasoningEffort": default, "supportedReasoningEfforts": efforts}])
+}
+
+async fn open_effort(staging: &Staging, transcript: &str) -> Arc<dyn AgentSession> {
+    let path = staging.home.path().join("effort.jsonl");
+    std::fs::write(&path, transcript).expect("the transcript is written");
+    let mut spec = staging.spec("plain");
+    spec.env.set.insert(
+        "FAKE_CODEX_TRANSCRIPT".to_owned(),
+        path.display().to_string(),
+    );
+    staging
+        .provider()
+        .open(spec)
+        .await
+        .expect("the session opens")
+}
+
+/// The effort notices of a turn: `kind` without its prefix, and the effort asked.
+async fn effort_said(session: &dyn AgentSession) -> Vec<(String, Value)> {
+    send_bounded(session, TurnInput::text("go"))
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderNotice { kind, data } => {
+                let kind = kind.strip_prefix("reasoning_effort_")?.to_owned();
+                let asked = data
+                    .get("requested")
+                    .or_else(|| data.get("reasoning_effort"));
+                assert_eq!(data["provider"], "codex");
+                assert!(
+                    data.get("applied").is_none_or(Value::is_null),
+                    "never read back"
+                );
+                Some((kind, asked.cloned().unwrap_or_default()))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn efforts_sent(staging: &Staging) -> Vec<Option<String>> {
+    staging
+        .requests("turn/start")
+        .iter()
+        .map(|request| request["params"]["effort"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_effort_goes_on_turn_start_and_the_way_back_is_the_launch_level() {
+    let staging = Staging::new();
+    let models = effort_models("medium", &["low", "medium", "high", "xhigh"]);
+    let session = open_effort(&staging, &effort_transcript(json!("low"), models, 5, false)).await;
+    assert!(session.capabilities().reasoning_effort);
+    assert!(effort_said(&*session).await.is_empty());
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Xhigh))
+        .await
+        .unwrap();
+    assert_eq!(
+        effort_said(&*session).await,
+        [("applied".to_owned(), json!("xhigh"))]
+    );
+    assert!(effort_said(&*session).await.is_empty(), "nothing changed");
+    session.set_reasoning_effort(None).await.unwrap();
+    assert_eq!(
+        effort_said(&*session).await,
+        [("applied".to_owned(), Value::Null)]
+    );
+    assert!(effort_said(&*session).await.is_empty());
+    session.close().await.unwrap();
+    // The server keeps a level until another replaces it: `low`, the launch's, is written
+    // once, and a turn nobody asked anything of carries no key at all.
+    let sent = efforts_sent(&staging);
+    let sent: Vec<Option<&str>> = sent.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        sent,
+        [None, Some("xhigh"), Some("xhigh"), Some("low"), None]
+    );
+    let first = &staging.requests("turn/start")[0]["params"];
+    assert!(first.get("effort").is_none(), "{first}");
+}
+
+#[tokio::test]
+async fn an_effort_codex_refuses_does_not_fail_the_turn() {
+    let staging = Staging::new();
+    // No description of the model: the level is sent, the server refuses the turn.
+    let session = open_effort(
+        &staging,
+        &effort_transcript(Value::Null, json!([]), 1, true),
+    )
+    .await;
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::Max))
+        .await
+        .unwrap();
+    let said = effort_said(&*session).await;
+    assert!(
+        said.contains(&("ignored".to_owned(), json!("max"))),
+        "{said:?}"
+    );
+    session.close().await.unwrap();
+    assert_eq!(efforts_sent(&staging), [Some("max".to_owned()), None]);
+}
+
+#[tokio::test]
+async fn a_codex_model_listed_without_effort_does_not_declare_it_and_gets_none() {
+    let staging = Staging::new();
+    let session = open_effort(
+        &staging,
+        &effort_transcript(Value::Null, effort_models("none", &[]), 1, false),
+    )
+    .await;
+    assert!(!session.capabilities().reasoning_effort);
+    session
+        .set_reasoning_effort(Some(ReasoningEffort::High))
+        .await
+        .expect("kept: the model may change");
+    assert_eq!(
+        effort_said(&*session).await,
+        [("ignored".to_owned(), json!("high"))]
+    );
+    session.close().await.unwrap();
+    assert_eq!(efforts_sent(&staging), [None]);
 }

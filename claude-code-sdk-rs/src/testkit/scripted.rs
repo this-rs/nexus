@@ -31,9 +31,9 @@ use crate::agent::{
     CancelScope, Capabilities, CompactionInfo, CompactionPhase, CompactionTrigger, Cost, CostBasis,
     EventStream, HealthStatus, HookPoint, HookPointLimit, HookSupport, InterruptOutcome,
     InterruptScope, ModelInfo, PermissionDecision, PolicyMode, ProviderError, ProviderHealth,
-    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec,
-    StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput, Usage,
-    hooks_not_supported_data,
+    ProviderKind, QuestionAnswer, QuestionReply, ReasoningEffort, ResumeToken, SessionHooks,
+    SessionSpec, StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput,
+    Usage, hooks_not_supported_data,
 };
 
 /// Capacity of the out-of-band buffer (contract §9).
@@ -513,6 +513,8 @@ pub enum RecordedCall {
     CancelTools(CancelScope),
     /// `AgentSession::set_model`.
     SetModel(String),
+    /// `AgentSession::set_reasoning_effort`.
+    SetReasoningEffort(Option<ReasoningEffort>),
     /// `AgentSession::set_policy_mode`.
     SetPolicyMode {
         /// Neutral mode.
@@ -624,6 +626,7 @@ impl ScriptedProvider {
             log: Arc::clone(&self.log),
             hooks: honoured_hooks,
             model: Mutex::new(spec.model.clone().unwrap_or_else(|| "default".to_owned())),
+            effort: Mutex::default(),
             resume_token,
             changed,
             state: Mutex::new(State {
@@ -881,6 +884,8 @@ struct Shared {
     /// Model the next turn runs on: the spec's, then what `set_model` and the
     /// `before_turn` directives asked for.
     model: Mutex<String>,
+    /// The effort of the session (`set_reasoning_effort`), and the one said last.
+    effort: Mutex<(Option<ReasoningEffort>, Option<ReasoningEffort>)>,
     resume_token: Option<ResumeToken>,
     /// Bumped at every state change; what the waiting steps listen to.
     changed: watch::Sender<u64>,
@@ -1260,12 +1265,14 @@ impl AgentSession for ScriptedSession {
         // `before_turn` (contract §3): the host may name the model of this turn.
         // Honoured only with `set_model_live`; otherwise said, never silently dropped.
         let mut opening = Vec::new();
+        let mut effort = None;
         if let Some(hooks) = &shared.hooks {
             let index = shared.lock().next_turn as u32;
             let current = lock(&shared.model).clone();
             let mut ctx = crate::agent::TurnContext::new(index, current.clone());
             ctx.input_chars = input.joined_text().len();
             let directive = hooks.before_turn(&ctx).await;
+            effort = directive.reasoning_effort;
             // A scripted model thinks as hard as its script says: an effort asked is
             // applied by nothing, and said ignored when the capability is not declared.
             if let Some(effort) = directive.reasoning_effort
@@ -1293,6 +1300,20 @@ impl AgentSession for ScriptedSession {
                         data: json!({ "model": model, "capability": "set_model_live" }),
                     });
                 }
+            }
+        }
+        // Declared: said applied when it changes, exactly as asked (contract v13).
+        if shared.capabilities.reasoning_effort {
+            let mut session = lock(&shared.effort);
+            let wanted = effort.or(session.0);
+            if wanted != session.1 {
+                session.1 = wanted;
+                opening.push(AgentEvent::ProviderNotice {
+                    kind: "reasoning_effort_applied".to_owned(),
+                    data: json!({
+                        "provider": "scripted", "requested": wanted, "applied": wanted,
+                    }),
+                });
             }
         }
         let mut state = shared.lock();
@@ -1500,6 +1521,22 @@ impl AgentSession for ScriptedSession {
         }
         drop(state);
         *lock(&shared.model) = model.to_owned();
+        Ok(())
+    }
+
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        let shared = &self.shared;
+        shared.record(RecordedCall::SetReasoningEffort(effort));
+        if shared.lock().closed {
+            return Err(ProviderError::Closed);
+        }
+        if !shared.capabilities.reasoning_effort {
+            return Err(ProviderError::unsupported("reasoning_effort"));
+        }
+        lock(&shared.effort).0 = effort;
         Ok(())
     }
 

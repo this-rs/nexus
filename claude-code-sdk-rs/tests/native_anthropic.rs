@@ -466,6 +466,7 @@ async fn check_conformance(route: Route) {
         Scenario::Reprise,
         Scenario::ChangementModele,
         Scenario::DirectiveModele,
+        Scenario::ChangementEffort,
         Scenario::Raisonnement,
         Scenario::FinUsageCout,
         Scenario::HorsTour,
