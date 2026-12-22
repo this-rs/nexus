@@ -625,6 +625,8 @@ mod tests {
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::Medium, "medium"),
             (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Xhigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
         ] {
             let mut asked = request(vec![tool()]);
             asked.reasoning_effort = Some(effort);
