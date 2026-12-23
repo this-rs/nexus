@@ -16,6 +16,10 @@
 //! request and the hook responses. The options built for each session are kept
 //! too ([`ClaudeCodeReplay::last_options`]).
 //!
+//! The replayed CLI answers the effort requests of a turn (`apply_flag_settings`,
+//! `get_settings`, contract v13) as the real one does: the level written is the one read
+//! back, and `null` gives the model's default, `medium`.
+//!
 //! Not captured, because there is no process: the command line, the child's
 //! environment, the MCP configuration file, signals and exit codes, the CLI
 //! version probe.
@@ -249,9 +253,39 @@ struct Player {
     inject: mpsc::UnboundedReceiver<ReplayStep>,
     messages: broadcast::Sender<Message>,
     control: mpsc::Sender<Value>,
+    /// The effort in force, as `get_settings` reports it.
+    effort: String,
 }
 
+/// The effort of a replayed CLI nobody set one on.
+const REPLAY_DEFAULT_EFFORT: &str = "medium";
+
 impl Player {
+    /// Answers the effort requests like the CLI (measured on 2.1.347).
+    async fn answer_effort(&mut self, line: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let mut response = serde_json::json!({
+            "subtype": "success",
+            "request_id": message["request_id"],
+        });
+        match message["request"]["subtype"].as_str() {
+            Some("apply_flag_settings") => {
+                self.effort = message["request"]["settings"]["effortLevel"]
+                    .as_str()
+                    .unwrap_or(REPLAY_DEFAULT_EFFORT)
+                    .to_owned();
+            },
+            Some("get_settings") => {
+                response["response"] = serde_json::json!({ "applied": { "effort": self.effort } });
+            },
+            _ => return,
+        }
+        let answer = serde_json::json!({ "type": "control_response", "response": response });
+        let _ = self.control.send(answer).await;
+    }
+
     /// Next stdin line, recorded; injections are played while waiting. `None`
     /// when stdin closed or the CLI was told to exit.
     async fn next_line(&mut self) -> Option<String> {
@@ -260,6 +294,7 @@ impl Player {
                 line = self.stdin.recv() => {
                     let line = line?;
                     lock(&self.shared.stdin).push(line.clone());
+                    self.answer_effort(&line).await;
                     return Some(line);
                 },
                 Some(step) = self.inject.recv() => {
@@ -331,6 +366,7 @@ impl Transport for ReplayTransport {
             inject: inject_rx,
             messages: messages_tx,
             control: control_tx,
+            effort: REPLAY_DEFAULT_EFFORT.to_owned(),
         };
         tokio::spawn(player.run(turns));
         self.stdin_tx = Some(stdin_tx);

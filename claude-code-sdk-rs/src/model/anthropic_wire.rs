@@ -48,11 +48,16 @@ pub(crate) const ANSWER_ROOM_ABOVE_BUDGET: u32 = 1024;
 
 /// The thinking budget each effort asks of the Messages API (contract v10):
 /// `{"type": "enabled", "budget_tokens": N}`. The lowest the API accepts is 1024.
+/// `xhigh` and `max` (v13) stay under the 64 000 output tokens the current models share
+/// once [`ANSWER_ROOM_ABOVE_BUDGET`] is added; a model with a smaller cap refuses them and
+/// the endpoint sends the request again without the effort, as for any other level.
 pub(crate) fn budget_tokens(effort: ReasoningEffort) -> u32 {
     match effort {
         ReasoningEffort::Low => 1024,
         ReasoningEffort::Medium => 4096,
         ReasoningEffort::High => 16_000,
+        ReasoningEffort::Xhigh => 32_000,
+        ReasoningEffort::Max => 62_000,
     }
 }
 
@@ -847,6 +852,8 @@ mod tests {
             (ReasoningEffort::Low, 1024),
             (ReasoningEffort::Medium, 4096),
             (ReasoningEffort::High, 16_000),
+            (ReasoningEffort::Xhigh, 32_000),
+            (ReasoningEffort::Max, 62_000),
         ] {
             // A small `max_tokens` is raised to budget + room; a large one is kept.
             let mut small = request(vec![ChatMessage::user("hi")]);
@@ -866,16 +873,18 @@ mod tests {
             let mut large = small.clone();
             large.max_tokens = Some(64_000);
             assert_eq!(build_request(&large, &options)["max_tokens"], 64_000);
-            // Without a `max_tokens`, the instance default holds (it is above every budget).
+            // Without a `max_tokens`, the instance default holds, raised above the budget
+            // for the levels that go past it (`xhigh`, `max`).
             let mut defaulted = small.clone();
             defaulted.max_tokens = None;
             assert_eq!(
                 build_request(&defaulted, &options)["max_tokens"],
-                DEFAULT_MAX_TOKENS
+                DEFAULT_MAX_TOKENS.max(budget + ANSWER_ROOM_ABOVE_BUDGET)
             );
             // The override is the ONLY difference with the body of today.
             let mut without = build_request(&defaulted, &options);
             without["thinking"] = today["thinking"].clone();
+            without["max_tokens"] = today["max_tokens"].clone();
             assert_eq!(without.to_string(), today.to_string());
         }
         // No effort: the configured `thinking` is sent exactly as today, none when none.

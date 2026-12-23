@@ -139,8 +139,8 @@ use crate::agent::{
     AgentEvent, AgentProvider, AgentSession, Capabilities, ContextWindow, ContextWindowSource,
     CostBasis, CredentialRef, CredentialResolver, EnvCredentialResolver, HookPoint, HookPointLimit,
     HookPoints, ImageSupportSource, McpServerSpec, McpServerStatus, ModelInfo, PermissionScope,
-    ProviderError, ProviderHealth, ProviderKind, ResumeToken, SandboxLevel, SessionSpec,
-    SubagentSupport, SystemPromptMode, hooks_not_supported_data, redact,
+    ProviderError, ProviderHealth, ProviderKind, ReasoningEffort, ResumeToken, SandboxLevel,
+    SessionSpec, SubagentSupport, SystemPromptMode, hooks_not_supported_data, redact,
 };
 use crate::model::PriceTable;
 use crate::transport::spawn::EnvPolicy;
@@ -932,6 +932,16 @@ impl CodexProvider {
                     capabilities.images = images;
                     capabilities.images_source = ImageSupportSource::Catalog;
                 }
+                capabilities.reasoning_effort = models
+                    .iter()
+                    .find(|info| Some(&info.id) == effective_model.as_ref())
+                    .and_then(|info| info.supported_efforts.as_ref())
+                    .is_none_or(|efforts| !efforts.is_empty());
+                let efforts = session::Efforts::new(
+                    thread.reasoning_effort,
+                    effective_model.clone(),
+                    models.clone(),
+                );
                 let image_models = models
                     .into_iter()
                     .filter_map(|info| info.supports_images.map(|images| (info.id, images)))
@@ -940,6 +950,7 @@ impl CodexProvider {
                     session::CoreParts {
                         capabilities,
                         image_models,
+                        efforts,
                         process,
                         settings: Arc::clone(&self.config),
                         thread_id: thread.thread.id,
@@ -1233,9 +1244,18 @@ impl AgentProvider for CodexProvider {
             before_subagent_stop: false,
             notification: true,
         });
-        // `before_turn` is never asked: the app-server's reasoning effort is a
-        // thread-level configuration, not a knob this session moves (contract v10).
-        capabilities.reasoning_effort = false;
+        // `turn/start.effort` (contract v13): `set_reasoning_effort` moves it between two
+        // turns, unless `model/list` said the model has none. `before_turn` is still never
+        // asked: a `TurnDirective` does not reach this provider.
+        capabilities.reasoning_effort = model.is_none_or(|model| {
+            self.models
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|info| info.id == model)
+                .and_then(|info| info.supported_efforts.as_ref())
+                .is_none_or(|efforts| !efforts.is_empty())
+        });
         capabilities.resume = true;
         capabilities.context_window = self.config.context_window.map(|value| ContextWindow {
             value,
@@ -2156,6 +2176,24 @@ fn parse_model_metadata(result: &Value) -> ModelCatalog {
             .input_modalities
             .as_ref()
             .map(|items| items.iter().any(|item| item == "image"));
+        // Absent: unknown. Listed and empty, or without any level of the contract: none.
+        info.supported_efforts = entry
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|options| {
+                let mut efforts: Vec<ReasoningEffort> = options
+                    .iter()
+                    .filter_map(|option| option.get("reasoningEffort")?.as_str())
+                    .filter_map(ReasoningEffort::parse)
+                    .collect();
+                efforts.sort_unstable();
+                efforts.dedup();
+                efforts
+            });
+        info.default_effort = entry
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .and_then(ReasoningEffort::parse);
         if entry.get("hidden").and_then(Value::as_bool) != Some(true) {
             catalog.visible_ids.insert(info.id.clone());
         }
@@ -2167,6 +2205,26 @@ fn parse_model_metadata(result: &Value) -> ModelCatalog {
 #[cfg(test)]
 mod model_list_tests {
     use super::*;
+
+    #[test]
+    fn reads_the_efforts_and_keeps_unknown_apart_from_none() {
+        use ReasoningEffort::{High, Low, Medium, Xhigh};
+        let listed = parse_model_metadata(&json!({"data": [
+            {"model": "a", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [
+                {"reasoningEffort": "xhigh", "description": ""},
+                {"reasoningEffort": "minimal", "description": ""},
+                {"reasoningEffort": "low", "description": ""},
+                {"reasoningEffort": "high", "description": ""}]},
+            {"model": "none", "supportedReasoningEfforts": [], "defaultReasoningEffort": "none"},
+            {"model": "unknown"},
+        ]}))
+        .models;
+        assert_eq!(listed[0].supported_efforts, Some(vec![Low, High, Xhigh]));
+        assert_eq!(listed[0].default_effort, Some(Medium));
+        assert_eq!(listed[1].supported_efforts, Some(vec![]));
+        assert_eq!(listed[1].default_effort, None);
+        assert_eq!(listed[2].supported_efforts, None);
+    }
 
     #[test]
     fn reads_model_then_id_and_skips_hidden() {

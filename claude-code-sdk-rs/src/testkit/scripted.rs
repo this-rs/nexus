@@ -31,9 +31,9 @@ use crate::agent::{
     CancelScope, Capabilities, CompactionInfo, CompactionPhase, CompactionTrigger, Cost, CostBasis,
     EventStream, HealthStatus, HookPoint, HookPointLimit, HookSupport, InterruptOutcome,
     InterruptScope, ModelInfo, PermissionDecision, PolicyMode, ProviderError, ProviderHealth,
-    ProviderKind, QuestionAnswer, QuestionReply, ResumeToken, SessionHooks, SessionSpec,
-    StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput, Usage,
-    hooks_not_supported_data,
+    ProviderKind, QuestionAnswer, QuestionReply, ReasoningEffort, ResumeToken, SessionHooks,
+    SessionSpec, StopReason, ToolCallInfo, ToolOutput, ToolPolicy, ToolResultInfo, TurnInput,
+    Usage, hooks_not_supported_data,
 };
 
 /// Capacity of the out-of-band buffer (contract §9).
@@ -513,6 +513,8 @@ pub enum RecordedCall {
     CancelTools(CancelScope),
     /// `AgentSession::set_model`.
     SetModel(String),
+    /// `AgentSession::set_reasoning_effort`.
+    SetReasoningEffort(Option<ReasoningEffort>),
     /// `AgentSession::set_policy_mode`.
     SetPolicyMode {
         /// Neutral mode.
@@ -624,6 +626,7 @@ impl ScriptedProvider {
             log: Arc::clone(&self.log),
             hooks: honoured_hooks,
             model: Mutex::new(spec.model.clone().unwrap_or_else(|| "default".to_owned())),
+            effort: Mutex::default(),
             resume_token,
             changed,
             state: Mutex::new(State {
@@ -881,6 +884,8 @@ struct Shared {
     /// Model the next turn runs on: the spec's, then what `set_model` and the
     /// `before_turn` directives asked for.
     model: Mutex<String>,
+    /// The effort of the session (`set_reasoning_effort`), and the one said last.
+    effort: Mutex<(Option<ReasoningEffort>, Option<ReasoningEffort>)>,
     resume_token: Option<ResumeToken>,
     /// Bumped at every state change; what the waiting steps listen to.
     changed: watch::Sender<u64>,
@@ -1260,12 +1265,16 @@ impl AgentSession for ScriptedSession {
         // `before_turn` (contract §3): the host may name the model of this turn.
         // Honoured only with `set_model_live`; otherwise said, never silently dropped.
         let mut opening = Vec::new();
+        let mut effort = None;
+        let mut omit_effort = false;
         if let Some(hooks) = &shared.hooks {
             let index = shared.lock().next_turn as u32;
             let current = lock(&shared.model).clone();
             let mut ctx = crate::agent::TurnContext::new(index, current.clone());
             ctx.input_chars = input.joined_text().len();
             let directive = hooks.before_turn(&ctx).await;
+            effort = directive.reasoning_effort;
+            omit_effort = directive.omit_reasoning_effort;
             // A scripted model thinks as hard as its script says: an effort asked is
             // applied by nothing, and said ignored when the capability is not declared.
             if let Some(effort) = directive.reasoning_effort
@@ -1288,11 +1297,39 @@ impl AgentSession for ScriptedSession {
                     *lock(&shared.model) = model.clone();
                     opening.push(AgentEvent::ModelChanged { model });
                 } else {
+                    // The destination effort belongs to the rejected model, too.
+                    effort = None;
+                    omit_effort = false;
                     opening.push(AgentEvent::ProviderNotice {
                         kind: "model_directive_ignored".to_owned(),
                         data: json!({ "model": model, "capability": "set_model_live" }),
                     });
                 }
+            }
+        }
+        // Declared: said applied when it changes, exactly as asked (contract v13).
+        if shared.capabilities.reasoning_effort {
+            let mut session = lock(&shared.effort);
+            let wanted = effort.or(session.0);
+            if omit_effort {
+                session.1 = None;
+                if let Some(level) = session.0.or(effort) {
+                    opening.push(AgentEvent::ProviderNotice {
+                        kind: "reasoning_effort_ignored".to_owned(),
+                        data: json!({
+                            "provider": "scripted", "reasoning_effort": level,
+                            "capability": "reasoning_effort",
+                        }),
+                    });
+                }
+            } else if wanted != session.1 {
+                session.1 = wanted;
+                opening.push(AgentEvent::ProviderNotice {
+                    kind: "reasoning_effort_applied".to_owned(),
+                    data: json!({
+                        "provider": "scripted", "requested": wanted, "applied": wanted,
+                    }),
+                });
             }
         }
         let mut state = shared.lock();
@@ -1503,6 +1540,22 @@ impl AgentSession for ScriptedSession {
         Ok(())
     }
 
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        let shared = &self.shared;
+        shared.record(RecordedCall::SetReasoningEffort(effort));
+        if shared.lock().closed {
+            return Err(ProviderError::Closed);
+        }
+        if !shared.capabilities.reasoning_effort {
+            return Err(ProviderError::unsupported("reasoning_effort"));
+        }
+        lock(&shared.effort).0 = effort;
+        Ok(())
+    }
+
     async fn set_policy_mode(
         &self,
         mode: PolicyMode,
@@ -1622,6 +1675,49 @@ mod tests {
         assert!(json.contains(r#""step": "emit""#), "{json}");
         let back: Script = serde_json::from_str(&json).unwrap();
         assert_eq!(back, script);
+    }
+
+    #[tokio::test]
+    async fn an_omitted_effort_on_the_scripted_provider_also_keeps_the_session_choice() {
+        use crate::agent::{SessionHooks, TurnContext, TurnDirective};
+        struct Omit;
+        #[async_trait::async_trait]
+        impl SessionHooks for Omit {
+            async fn before_turn(&self, ctx: &TurnContext) -> TurnDirective {
+                if ctx.turn_index == 0 {
+                    TurnDirective::model("plain").without_reasoning_effort()
+                } else {
+                    TurnDirective::none()
+                }
+            }
+        }
+        let mut caps = Capabilities::none();
+        caps.reasoning_effort = true;
+        caps.hooks = HookSupport::InProtocol;
+        caps.set_model_live = true;
+        let provider = ScriptedProvider::new("fake", Script::new(caps));
+        let mut spec = SessionSpec::new("/work");
+        spec.hooks = Some(Arc::new(Omit));
+        let session = provider.open(spec).await.unwrap();
+        session
+            .set_reasoning_effort(Some(ReasoningEffort::High))
+            .await
+            .unwrap();
+        for expected in ["reasoning_effort_ignored", "reasoning_effort_applied"] {
+            let events = collect(session.send_turn(TurnInput::text("ping")).await.unwrap()).await;
+            let kinds: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ProviderNotice { kind, .. }
+                        if kind.starts_with("reasoning_effort_") =>
+                    {
+                        Some(kind.as_str())
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kinds, [expected]);
+        }
     }
 
     #[tokio::test]

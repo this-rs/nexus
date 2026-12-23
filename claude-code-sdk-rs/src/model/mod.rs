@@ -417,6 +417,39 @@ pub struct EndpointProbe {
     pub checked_at_ms: u64,
 }
 
+/// What happened to the reasoning effort on one completion. This is local to the
+/// request: another session can teach the same endpoint a refusal concurrently.
+/// Sending a value is NOT confirmation that the model used it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EffortDispatch {
+    /// No observation, including a failure before a stream opened.
+    #[default]
+    Unknown,
+    /// The request that opened the stream carried this setting (None: no override).
+    Sent(Option<ReasoningEffort>),
+    /// The endpoint dropped the requested level, before sending or on a 400 retry.
+    Ignored(ReasoningEffort),
+}
+
+#[cfg(feature = "provider-native")]
+impl EffortDispatch {
+    /// Compare the requested field with the one on the final attempt, not the
+    /// shared refusal cache (which can change while this request is in flight).
+    fn observed(
+        requested: Option<ReasoningEffort>,
+        sent: Option<ReasoningEffort>,
+        result: Result<CompletionStream, ProviderError>,
+    ) -> (Result<CompletionStream, ProviderError>, Self) {
+        let report = match (requested, sent) {
+            (Some(level), None) => Self::Ignored(level),
+            _ if result.is_ok() => Self::Sent(sent),
+            _ => Self::Unknown,
+        };
+        (result, report)
+    }
+}
+
 /// A bare model behind an API.
 #[async_trait]
 pub trait ModelEndpoint: Send + Sync {
@@ -432,6 +465,15 @@ pub trait ModelEndpoint: Send + Sync {
     /// Starts a completion and returns its chunks.
     async fn complete(&self, request: CompletionRequest)
     -> Result<CompletionStream, ProviderError>;
+
+    /// Like [`Self::complete`], also reporting a removed effort even if the retry
+    /// itself fails. An endpoint without this observation makes no claim.
+    async fn complete_observed(
+        &self,
+        request: CompletionRequest,
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        (self.complete(request).await, EffortDispatch::Unknown)
+    }
 
     /// Tool-call probe (A30): cached per (instance, model).
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError>;
@@ -507,5 +549,52 @@ mod tests {
         );
         let plain = ChatMessage::user("x");
         assert_eq!(plain.images_as_text(), plain);
+    }
+}
+
+/// What an endpoint learned of the efforts its server refuses, for the life of the instance.
+///
+/// A refusal of `low`, `medium` or `high` closes the knob: nothing is sent any more. A
+/// refusal of `xhigh` or `max` closes only the levels from that one up: many models take
+/// the first three alone, and one conversation that asked `max` must not take `low` away
+/// from every other conversation of the instance.
+#[cfg(feature = "provider-native")]
+#[derive(Debug, Default)]
+pub(crate) struct RefusedEfforts(std::sync::Mutex<Option<ReasoningEffort>>);
+
+#[cfg(feature = "provider-native")]
+impl RefusedEfforts {
+    /// The level that may go on this request. A higher level refused in another
+    /// conversation never hides a lower one.
+    pub(crate) fn filter(&self, requested: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+        requested.filter(|level| !self.refuses(*level))
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<ReasoningEffort>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Remembers that the level was refused.
+    pub(crate) fn learn(&self, effort: Option<ReasoningEffort>) {
+        let Some(effort) = effort else { return };
+        let level = if effort > ReasoningEffort::High {
+            effort
+        } else {
+            ReasoningEffort::Low
+        };
+        let mut from = self.known();
+        *from = Some(from.map_or(level, |known| known.min(level)));
+    }
+
+    /// Whether this level is known to be refused.
+    pub(crate) fn refuses(&self, effort: ReasoningEffort) -> bool {
+        self.known().is_some_and(|from| effort >= from)
+    }
+
+    /// Whether every level is.
+    pub(crate) fn all(&self) -> bool {
+        self.refuses(ReasoningEffort::Low)
     }
 }

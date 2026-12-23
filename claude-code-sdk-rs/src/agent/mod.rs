@@ -78,7 +78,7 @@ pub use spec::{
 /// [`ResumeToken`]) or a trait signature changes. The JSON snapshots in
 /// `tests/agent_contract_snapshots.rs` carry it: changing a shape without
 /// changing the version fails that test.
-pub const CONTRACT_VERSION: u32 = 12;
+pub const CONTRACT_VERSION: u32 = 13;
 
 /// Events of a turn, or of the out-of-band channel.
 pub type EventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
@@ -225,6 +225,13 @@ pub struct ModelInfo {
     /// Whether the model emits reasoning, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
+    /// Reasoning efforts the model takes (contract v13). `None`: unknown. `Some([])`: the
+    /// provider said the model has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_efforts: Option<Vec<ReasoningEffort>>,
+    /// Effort the model runs at when nobody asks one, when known (contract v13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<ReasoningEffort>,
     /// Whether this is the instance's default model.
     #[serde(default)]
     pub is_default: bool,
@@ -244,6 +251,8 @@ impl ModelInfo {
             supports_images: None,
             input_modalities: None,
             supports_thinking: None,
+            supported_efforts: None,
+            default_effort: None,
             is_default: false,
             pricing: None,
         }
@@ -320,6 +329,24 @@ pub trait AgentSession: Send + Sync {
 
     /// Changes the model of the live session.
     async fn set_model(&self, model: &str) -> Result<(), ProviderError>;
+
+    /// Sets how hard the model thinks from the **next** turn on (contract v13), never on
+    /// the running one. `None` goes back to what the session was launched with. Sticky:
+    /// it holds until the next call. A `TurnDirective::reasoning_effort` covers its one
+    /// turn and wins over it.
+    ///
+    /// `Ok` means « kept », not « applied »: the turn that takes it says
+    /// `provider_notice { reasoning_effort_applied }`, or `reasoning_effort_ignored` when
+    /// the engine or the model did not take it. The turn runs in both cases.
+    ///
+    /// Default: [`ProviderError::Unsupported`] with the capability `reasoning_effort`.
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        let _ = effort;
+        Err(ProviderError::unsupported("reasoning_effort"))
+    }
 
     /// Changes the policy mode of the live session. Only the mode can change after
     /// opening; `native` is the provider's own mode name when the caller knows it.

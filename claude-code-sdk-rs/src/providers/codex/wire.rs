@@ -342,6 +342,10 @@ pub struct ThreadResult {
     /// Model in effect (NOT VERIFIED: present in the response from memory).
     #[serde(default)]
     pub model: Option<String>,
+    /// Reasoning effort the thread starts at (captured on 0.160.0 and 0.162.1; in the
+    /// 0.174.0 schema). On `thread/resume`, the last one the thread was left at.
+    #[serde(default, rename = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// One input of `turn/start` on the stable app-server surface.
@@ -395,6 +399,10 @@ pub struct TurnStartParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub sandbox_policy: Option<SandboxPolicy>,
+    /// Reasoning effort « for this turn and subsequent turns » (0.174.0 schema): sticky,
+    /// and absent it leaves the one in place. A plain string on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// A turn as `turn/start` and the turn notifications carry it.

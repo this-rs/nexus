@@ -46,10 +46,10 @@ use super::wire::{
 };
 use crate::agent::{
     AgentEvent, AgentSession, CancelOutcome, CancelScope, Capabilities, EventStream, HookReply,
-    InputBlock, InterruptOutcome, InterruptScope, NotificationInfo, PermissionDecision,
+    InputBlock, InterruptOutcome, InterruptScope, ModelInfo, NotificationInfo, PermissionDecision,
     PermissionScope, PolicyDecision, PolicyMode, ProcessDiagnostic, PromptInfo, ProviderError,
-    ProviderKind, QuestionAnswer, ResumeToken, SessionHooks, SessionLimits, StopReason, ToolPolicy,
-    TurnInput, prompt_blocked_text,
+    ProviderKind, QuestionAnswer, ReasoningEffort, ResumeToken, SessionHooks, SessionLimits,
+    StopReason, ToolPolicy, TurnInput, prompt_blocked_text,
 };
 
 /// Capacity of the out-of-band buffer.
@@ -157,6 +157,128 @@ enum StopCause {
     TimedOut(u64),
 }
 
+/// What the session knows of the efforts of the server: the one the thread started at, and
+/// what `model/list` says of each model.
+///
+/// `turn/start.effort` is sticky on the server and has no value for « the default » (the
+/// 0.174.0 schema: absent or `null` leaves the one in place), so going back is a level like
+/// another, found here.
+#[derive(Debug, Default)]
+pub(crate) struct Efforts {
+    launch: Option<String>,
+    launch_model: Option<String>,
+    models: Vec<ModelInfo>,
+}
+
+impl Efforts {
+    pub(crate) fn new(
+        launch: Option<String>,
+        launch_model: Option<String>,
+        models: Vec<ModelInfo>,
+    ) -> Self {
+        Self {
+            launch,
+            launch_model,
+            models,
+        }
+    }
+
+    fn info(&self, model: Option<&str>) -> Option<&ModelInfo> {
+        self.models
+            .iter()
+            .find(|info| Some(info.id.as_str()) == model)
+    }
+
+    fn default_of(&self, model: Option<&str>) -> Option<&'static str> {
+        self.info(model)?
+            .default_effort
+            .map(ReasoningEffort::as_str)
+    }
+
+    /// Whether `model` takes `effort`; a model nobody described is given the benefit.
+    fn takes(&self, model: Option<&str>, effort: ReasoningEffort) -> bool {
+        self.info(model)
+            .and_then(|info| info.supported_efforts.as_ref())
+            .is_none_or(|efforts| efforts.contains(&effort))
+    }
+
+    /// The level that brings the thread back to what it was launched with: the launch
+    /// level when it was chosen (it is not the default of the launch model), else the
+    /// default of the model now in force. `None` when neither is known.
+    fn back(&self, model: Option<&str>) -> Option<String> {
+        let launch = self.launch.as_deref();
+        let chosen = launch.filter(|_| launch != self.default_of(self.launch_model.as_deref()));
+        chosen
+            .filter(|level| {
+                ReasoningEffort::parse(level).is_none_or(|effort| self.takes(model, effort))
+            })
+            .or_else(|| self.default_of(model))
+            .or(launch)
+            .map(str::to_owned)
+    }
+
+    /// The effort of the turn about to start: `asked` by the session, `sent` still in
+    /// place on the server.
+    fn plan(
+        &self,
+        asked: Option<ReasoningEffort>,
+        sent: Option<ReasoningEffort>,
+        model: Option<&str>,
+    ) -> EffortPlan {
+        if let Some(effort) = asked
+            && self.takes(model, effort)
+        {
+            return EffortPlan {
+                field: Some(effort.as_str().to_owned()),
+                sent: Some(effort),
+                notice: (sent != asked).then(|| effort_applied(asked)),
+            };
+        }
+        // Nobody asks one, or the model does not take the one asked: the turn runs at the
+        // launch value, written back when an earlier turn moved it.
+        let back = sent.and_then(|_| self.back(model));
+        let stuck = sent.is_some() && back.is_none();
+        EffortPlan {
+            sent: if stuck { sent } else { None },
+            field: back,
+            notice: if asked.is_some() || stuck {
+                Some(effort_ignored(asked))
+            } else {
+                sent.map(|_| effort_applied(None))
+            },
+        }
+    }
+}
+
+/// What a turn writes and says of its effort.
+#[derive(Debug, PartialEq)]
+struct EffortPlan {
+    /// `turn/start.effort`; `None` writes nothing.
+    field: Option<String>,
+    /// The effort of the session in place on the server once the turn is accepted.
+    sent: Option<ReasoningEffort>,
+    notice: Option<AgentEvent>,
+}
+
+/// `applied` is `null`: the app-server's answer to `turn/start` carries no effort.
+fn effort_applied(requested: Option<ReasoningEffort>) -> AgentEvent {
+    AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_applied".to_owned(),
+        data: json!({ "provider": "codex", "requested": requested, "applied": null }),
+    }
+}
+
+fn effort_ignored(requested: Option<ReasoningEffort>) -> AgentEvent {
+    AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_ignored".to_owned(),
+        data: json!({
+            "provider": "codex",
+            "reasoning_effort": requested,
+            "capability": "reasoning_effort",
+        }),
+    }
+}
+
 struct PendingAsk {
     rpc_id: Value,
     kind: AskKind,
@@ -202,6 +324,10 @@ pub(crate) struct State {
     pending: HashMap<String, PendingAsk>,
     policy: ToolPolicy,
     model: Option<String>,
+    /// The sticky effort of the session (`set_reasoning_effort`, contract v13).
+    effort: Option<ReasoningEffort>,
+    /// The effort of an earlier turn, still in place on the server.
+    effort_sent: Option<ReasoningEffort>,
     map: MapState,
 }
 
@@ -246,6 +372,7 @@ impl State {
 pub(crate) struct Core {
     pub(crate) capabilities: Capabilities,
     image_models: std::collections::BTreeMap<String, bool>,
+    efforts: Efforts,
     process: Arc<Process>,
     thread_id: String,
     cwd: String,
@@ -272,6 +399,7 @@ pub(crate) struct Core {
 pub(crate) struct CoreParts {
     pub(crate) capabilities: Capabilities,
     pub(crate) image_models: std::collections::BTreeMap<String, bool>,
+    pub(crate) efforts: Efforts,
     pub(crate) process: Arc<Process>,
     pub(crate) settings: Arc<CodexConfig>,
     pub(crate) thread_id: String,
@@ -318,6 +446,8 @@ impl Core {
             pending: HashMap::new(),
             policy: parts.policy,
             model: parts.model,
+            effort: None,
+            effort_sent: None,
             session_context: parts.session_context,
             map,
         };
@@ -327,6 +457,7 @@ impl Core {
         let core = Arc::new(Self {
             capabilities: parts.capabilities,
             image_models: parts.image_models,
+            efforts: parts.efforts,
             process: parts.process,
             thread_id: parts.thread_id,
             cwd: parts.cwd,
@@ -763,6 +894,7 @@ impl Core {
             model: state.model.clone(),
             approval_policy: Some(approval),
             sandbox_policy: Some(sandbox_policy),
+            effort: None,
         }
     }
 
@@ -968,13 +1100,13 @@ impl AgentSession for CodexSession {
         // read here, so nothing is written) or after it (it sees `Writing`, and the
         // dispatch owner issues the interrupt once the turn id is known) — so a
         // `turn/interrupt` can never precede the `turn/start` it cancels.
-        let (stopped, params) = {
+        let (stopped, params, effort) = {
             let mut state = self.core.lock();
             if state.closed || state.turn_seq != seq || state.turn.is_none() {
                 return Err(ProviderError::Closed);
             }
             if state.stop.is_some() {
-                (true, None)
+                (true, None, None)
             } else {
                 // The model may have moved while the hook ran (`set_model`): the image gate
                 // is decided HERE, at the same atomic boundary as the snapshot.
@@ -989,6 +1121,11 @@ impl AgentSession for CodexSession {
                     return Err(ProviderError::unsupported("images"));
                 }
                 let mut params = self.core.turn_params(&state, &input);
+                let mut effort =
+                    self.core
+                        .efforts
+                        .plan(state.effort, state.effort_sent, state.model.as_deref());
+                params.effort = effort.field.take();
                 // `session_start`'s context opens the first user message, and
                 // `user_prompt_submit`'s follows the prompt, as the native harness does.
                 // Both are CLONED here: they are consumed only once a turn is dispatched,
@@ -1004,7 +1141,11 @@ impl AgentSession for CodexSession {
                 state.prompt_stop = None;
                 state.dispatch = Dispatch::Writing;
                 state.owner_pending = true;
-                (false, Some(params))
+                (
+                    false,
+                    Some(params),
+                    Some((state.effort, effort.sent, effort.notice)),
+                )
             }
         };
         if stopped {
@@ -1047,17 +1188,36 @@ impl AgentSession for CodexSession {
         // own terminal.
         slot.disarm();
         let (answered, answer) = tokio::sync::oneshot::channel();
+        let (asked_effort, mut effort_sent, notice) = effort.unwrap_or_default();
         {
             let core = Arc::clone(&self.core);
             tokio::spawn(async move {
                 // The dispatch write takes the wire gate: a cancel can never be written
                 // before the turn it cancels. The gate is dropped before any cancel path
                 // (which takes it again).
+                let mut effort_refused = false;
                 let outcome = {
                     let _gate = core.wire_gate.lock().await;
-                    core.process
+                    // A refusal of a turn that carries an effort is asked once more
+                    // without it: an effort never fails a turn (contract v10). Refused is
+                    // proven, no turn exists.
+                    let mut plain = params.clone();
+                    let carried = plain
+                        .as_object_mut()
+                        .is_some_and(|fields| fields.remove("effort").is_some());
+                    let first = core
+                        .process
                         .request_classified("turn/start", params, REQUEST_TIMEOUT)
-                        .await
+                        .await;
+                    match first {
+                        Err((_, super::transport::RequestFailure::Refused)) if carried => {
+                            effort_refused = true;
+                            core.process
+                                .request_classified("turn/start", plain, REQUEST_TIMEOUT)
+                                .await
+                        },
+                        other => other,
+                    }
                 };
                 let turn_id = match outcome {
                     Ok(result) => match serde_json::from_value::<TurnStartResult>(result) {
@@ -1106,6 +1266,10 @@ impl AgentSession for CodexSession {
                     // exactly once — even when the turn's terminal arrived before this
                     // answer and its stream is already closed.
                     state.session_context = None;
+                    if effort_refused {
+                        effort_sent = state.effort_sent;
+                    }
+                    state.effort_sent = effort_sent;
                     let alive = state.turn_seq == seq && state.turn.is_some();
                     if alive {
                         if state.turn_id.is_none() {
@@ -1141,18 +1305,23 @@ impl AgentSession for CodexSession {
                         }
                     });
                 }
-                let _ = answered.send(Ok(()));
+                let _ = answered.send(Ok(effort_refused));
             });
         }
-        match answer.await {
-            Ok(Ok(())) => {},
+        // The retry may have reached its terminal before turn/start even answered.
+        // Prepend exactly one verdict to THIS receiver, never to the current (possibly
+        // newer) turn or out-of-band queue. Nothing has been yielded to the caller yet.
+        let verdict = match answer.await {
+            Ok(Ok(true)) => Some(effort_ignored(asked_effort)),
+            Ok(Ok(false)) => notice,
             // The refusal is the answer of `send_turn`; the owner already released the slot.
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(ProviderError::Closed),
-        }
-        Ok(Box::pin(
+        };
+        use futures::StreamExt;
+        Ok(Box::pin(futures::stream::iter(verdict).chain(
             tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
-        ))
+        )))
     }
 
     async fn answer_permission(
@@ -1254,6 +1423,16 @@ impl AgentSession for CodexSession {
         Ok(())
     }
 
+    /// Kept, and written on the next `turn/start`: the running turn keeps its effort.
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        self.core.usable()?;
+        self.core.lock().effort = effort;
+        Ok(())
+    }
+
     async fn set_policy_mode(
         &self,
         mode: PolicyMode,
@@ -1329,5 +1508,95 @@ impl Drop for CodexSession {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { process.shutdown().await });
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+    use ReasoningEffort::{High, Low, Max, Medium};
+
+    fn model(id: &str, default: ReasoningEffort, efforts: &[ReasoningEffort]) -> ModelInfo {
+        let mut info = ModelInfo::new(id);
+        info.supported_efforts = Some(efforts.to_vec());
+        info.default_effort = Some(default);
+        info
+    }
+
+    fn efforts(launch: Option<&str>) -> Efforts {
+        Efforts::new(
+            launch.map(str::to_owned),
+            Some("a".into()),
+            vec![
+                model("a", Medium, &[Low, Medium, High]),
+                model("b", Low, &[Low, High]),
+                model("none", Low, &[]),
+            ],
+        )
+    }
+
+    #[test]
+    fn nothing_asked_writes_and_says_nothing() {
+        let plan = efforts(Some("high")).plan(None, None, Some("a"));
+        assert_eq!(
+            plan,
+            EffortPlan {
+                field: None,
+                sent: None,
+                notice: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_effort_is_on_every_turn_and_said_once() {
+        let known = efforts(None);
+        let first = known.plan(Some(High), None, Some("a"));
+        assert_eq!(first.field.as_deref(), Some("high"));
+        assert_eq!(first.notice, Some(effort_applied(Some(High))));
+        let second = known.plan(Some(High), first.sent, Some("a"));
+        assert_eq!(second.field.as_deref(), Some("high"));
+        assert_eq!(second.notice, None);
+        // A model nobody described gets the level asked.
+        let other = known.plan(Some(Max), None, Some("unlisted"));
+        assert_eq!(other.field.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn the_way_back_is_the_launch_level_when_it_was_chosen_else_the_models_default() {
+        let field = |launch, on| efforts(launch).plan(None, Some(High), Some(on)).field;
+        assert_eq!(field(Some("low"), "a").as_deref(), Some("low"));
+        assert_eq!(field(Some("low"), "b").as_deref(), Some("low"));
+        // Launched on the default of `a`: on `b`, the default of `b`.
+        assert_eq!(field(Some("medium"), "a").as_deref(), Some("medium"));
+        assert_eq!(field(Some("medium"), "b").as_deref(), Some("low"));
+        assert_eq!(field(None, "a").as_deref(), Some("medium"));
+        let back = efforts(None).plan(None, Some(High), Some("a"));
+        assert_eq!((back.sent, back.notice), (None, Some(effort_applied(None))));
+    }
+
+    #[test]
+    fn a_way_back_nobody_knows_is_said_and_tried_again() {
+        let blind = Efforts::new(None, Some("a".into()), Vec::new());
+        let plan = blind.plan(None, Some(High), Some("a"));
+        assert_eq!(
+            plan,
+            EffortPlan {
+                field: None,
+                sent: Some(High),
+                notice: Some(effort_ignored(None))
+            }
+        );
+    }
+
+    #[test]
+    fn a_level_the_model_does_not_take_is_ignored_and_leaves_the_launch_value() {
+        let known = efforts(None);
+        let plan = known.plan(Some(Max), Some(High), Some("a"));
+        assert_eq!(plan.field.as_deref(), Some("medium"));
+        assert_eq!(plan.notice, Some(effort_ignored(Some(Max))));
+        let plan = known.plan(Some(High), None, Some("none"));
+        assert_eq!(plan.field, None);
+        assert_eq!(plan.notice, Some(effort_ignored(Some(High))));
     }
 }

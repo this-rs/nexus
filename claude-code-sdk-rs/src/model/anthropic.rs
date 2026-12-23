@@ -23,7 +23,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +37,10 @@ use super::openai::{
     locked, map_reqwest, pinned_client, read_body, scrub, send_request, timeout_error,
 };
 use super::sse::SseDecoder;
-use super::{CompletionRequest, CompletionStream, EndpointProbe, ModelEndpoint};
+use super::{
+    CompletionRequest, CompletionStream, EffortDispatch, EndpointProbe, ModelEndpoint,
+    RefusedEfforts,
+};
 use crate::agent::credentials::WipedText;
 use crate::agent::{
     ContextWindow, ContextWindowSource, CredentialRef, CredentialResolver, ImageSupportSource,
@@ -152,7 +154,8 @@ pub struct AnthropicEndpoint {
     /// `thinking` / `budget_tokens`, a model or an account without extended thinking): a
     /// locked quirk, learned once for the life of the instance, so that no later turn
     /// pays a refused request for it.
-    effort_refused: AtomicBool,
+    /// `xhigh` and `max` (v13) are remembered apart, see [`RefusedEfforts`].
+    effort_refused: RefusedEfforts,
 }
 
 impl std::fmt::Debug for AnthropicEndpoint {
@@ -173,7 +176,7 @@ impl AnthropicEndpoint {
             guard,
             client: Mutex::new(None),
             probes: Mutex::new(HashMap::new()),
-            effort_refused: AtomicBool::new(false),
+            effort_refused: RefusedEfforts::default(),
         }
     }
 
@@ -191,7 +194,7 @@ impl AnthropicEndpoint {
     /// Whether the API refused the thinking override of an effort once (contract v10):
     /// from then on an effort is dropped before sending and the configured `thinking` goes.
     pub fn reasoning_effort_refused(&self) -> bool {
-        self.effort_refused.load(Ordering::SeqCst)
+        self.effort_refused.all()
     }
 
     /// One `POST /v1/messages`, the stream opened.
@@ -396,6 +399,13 @@ impl ModelEndpoint for AnthropicEndpoint {
         true
     }
 
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, ProviderError> {
+        self.complete_observed(request).await.0
+    }
+
     /// A request that asks an effort is never allowed to fail the turn for it: ANY `400`
     /// is sent ONCE more with the configured `thinking` and without the effort, and the
     /// instance remembers when that second request is the one that works.
@@ -406,15 +416,15 @@ impl ModelEndpoint for AnthropicEndpoint {
     /// the host asked for. A thinking override is also refused for `temperature` or a
     /// forced `tool_choice`. The rule of the contract ("an effort never fails a turn")
     /// holds only if the fallback does not depend on how the API words its refusal.
-    async fn complete(
+    async fn complete_observed(
         &self,
         mut request: CompletionRequest,
-    ) -> Result<CompletionStream, ProviderError> {
-        if self.reasoning_effort_refused() {
-            request.reasoning_effort = None;
-        }
-        match self.start_once(&request).await {
-            Err(ProviderError::InvalidRequest { detail }) if request.reasoning_effort.is_some() => {
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        let requested = request.reasoning_effort;
+        request.reasoning_effort = self.effort_refused.filter(requested);
+        let asked = request.reasoning_effort;
+        let result = match self.start_once(&request).await {
+            Err(ProviderError::InvalidRequest { detail }) if asked.is_some() => {
                 tracing::warn!(
                     instance = %self.config.instance_id,
                     detail = %detail,
@@ -426,12 +436,13 @@ impl ModelEndpoint for AnthropicEndpoint {
                 // success is the evidence, whatever the message said. A refusal that
                 // names the override teaches the instance even when the retry fails too.
                 if retried.is_ok() || anthropic_wire::refuses_thinking(&detail) {
-                    self.effort_refused.store(true, Ordering::SeqCst);
+                    self.effort_refused.learn(asked);
                 }
                 retried
             },
             other => other,
-        }
+        };
+        EffortDispatch::observed(requested, request.reasoning_effort, result)
     }
 
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError> {

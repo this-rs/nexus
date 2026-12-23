@@ -651,13 +651,16 @@ impl TurnContext {
     }
 }
 
-/// How hard the model is asked to think on one turn (contract v10): what the host's
-/// cognitive router asks of a turn, applied by the providers that have a per-turn knob
-/// (`Capabilities::reasoning_effort`) and said ignored by the others, never an error.
+/// How hard the model is asked to think (contract v10, five levels since v13): what the
+/// host's cognitive router asks of one turn ([`TurnDirective`]) or the person of the
+/// session (`AgentSession::set_reasoning_effort`), applied by the providers that have a
+/// knob for it (`Capabilities::reasoning_effort`) and said ignored by the others, never
+/// an error.
 ///
 /// What each level becomes on the wire is the provider's business: a thinking budget on
-/// the Anthropic Messages API, `reasoning_effort` on an OpenAI-compatible server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// the Anthropic Messages API, `reasoning_effort` on an OpenAI-compatible server, a flag
+/// setting of the Claude Code CLI, `turn/start.effort` on Codex. The levels are ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ReasoningEffort {
@@ -665,17 +668,32 @@ pub enum ReasoningEffort {
     Low,
     /// The provider's middle ground.
     Medium,
-    /// As long as the provider allows: hard problems.
+    /// A long think: hard problems.
     High,
+    /// Above `high`, on the models that have it (contract v13).
+    Xhigh,
+    /// As long as the model allows (contract v13).
+    Max,
 }
 
 impl ReasoningEffort {
-    /// The level as the wire spells it (`low`, `medium`, `high`).
+    /// Every level, from the lightest to the heaviest.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
+    /// The level spelled `text` on the wire; `None` for a level this contract does not
+    /// know (Codex advertises `minimal` or `none` on some models).
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+
+    /// The level as the wire spells it (`low`, `medium`, `high`, `xhigh`, `max`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -696,9 +714,15 @@ pub struct TurnDirective {
     /// How hard the model should think on THIS turn, when the hook wants to say
     /// (contract v10). Unlike `model`, which makes a model active for the turns that
     /// follow, the effort covers the turn it is asked for and nothing after it: a
-    /// directive that says nothing sends the endpoint's configured thinking, as always.
+    /// directive that says nothing goes back to the session's effort
+    /// (`AgentSession::set_reasoning_effort`), else to what the session was launched with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Ignore the session effort on this turn alone, e.g. after routing to a model
+    /// that takes none. Unlike an absent `reasoning_effort`, this does not inherit.
+    /// Wins if a wire peer sends both fields (contract v13).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub omit_reasoning_effort: bool,
 }
 
 impl TurnDirective {
@@ -711,7 +735,7 @@ impl TurnDirective {
     pub fn model(model: impl Into<String>) -> Self {
         Self {
             model: Some(model.into()),
-            reasoning_effort: None,
+            ..Self::default()
         }
     }
 
@@ -723,6 +747,15 @@ impl TurnDirective {
     /// The same directive, asking `effort` of the turn.
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
+        self.omit_reasoning_effort = false;
+        self
+    }
+
+    /// Run this turn without a reasoning effort override. Restore the launch setting
+    /// if needed, but keep the session choice for subsequent turns (contract v13).
+    pub fn without_reasoning_effort(mut self) -> Self {
+        self.reasoning_effort = None;
+        self.omit_reasoning_effort = true;
         self
     }
 }
@@ -1127,6 +1160,20 @@ mod tests {
     }
 
     #[test]
+    fn omitted_effort_is_distinct_from_inheriting_the_session() {
+        let wire = serde_json::json!({"model":"plain", "omit_reasoning_effort":true});
+        let omitted: TurnDirective = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&omitted).unwrap(), wire);
+        assert_ne!(omitted, TurnDirective::model("plain"));
+        let explicit = TurnDirective::model("plain").with_reasoning_effort(ReasoningEffort::High);
+        assert_eq!(explicit.clone().without_reasoning_effort(), omitted);
+        assert_eq!(
+            omitted.with_reasoning_effort(ReasoningEffort::High),
+            explicit
+        );
+    }
+
+    #[test]
     fn a_turn_directive_round_trips_with_its_effort_and_without() {
         let directive = TurnDirective::model("m").with_reasoning_effort(ReasoningEffort::High);
         let json = serde_json::to_value(&directive).unwrap();
@@ -1143,6 +1190,7 @@ mod tests {
             TurnDirective {
                 model: None,
                 reasoning_effort: Some(ReasoningEffort::Low),
+                omit_reasoning_effort: false,
             }
         );
         assert_eq!(
@@ -1156,6 +1204,8 @@ mod tests {
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::Medium, "medium"),
             (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Xhigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
         ] {
             assert_eq!(effort.to_string(), text);
             assert_eq!(serde_json::to_value(effort).unwrap(), text);
@@ -1164,6 +1214,9 @@ mod tests {
                 effort
             );
         }
-        assert!(serde_json::from_str::<ReasoningEffort>(r#""max""#).is_err());
+        assert!(serde_json::from_str::<ReasoningEffort>(r#""ultra""#).is_err());
+        assert_eq!(ReasoningEffort::parse("max"), Some(ReasoningEffort::Max));
+        assert_eq!(ReasoningEffort::parse("minimal"), None);
+        assert!(ReasoningEffort::ALL.is_sorted(), "the levels are ordered");
     }
 }

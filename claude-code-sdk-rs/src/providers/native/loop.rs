@@ -47,14 +47,14 @@ use super::tools::{ToolEntry, ToolRegistry};
 use crate::agent::{
     AgentEvent, CompactOutcome, CompactionInfo, CompactionPhase, CompactionTrigger, Cost,
     CostBasis, DeltaKind, HookReply, HookVerdict, InputBlock, ModelUsage, NotificationInfo,
-    PermissionDecision, PolicyDecision, PromptInfo, ProviderError, QuestionReply,
+    PermissionDecision, PolicyDecision, PromptInfo, ProviderError, QuestionReply, ReasoningEffort,
     STOP_HOOK_BLOCK_CAP, SessionStartInfo, StopInfo, StopReason, SubagentStopInfo, ToolCallInfo,
-    ToolCategory, ToolOutput, ToolResultInfo, TurnContext, TurnInput, Usage, prompt_blocked_text,
-    stop_hook_feedback,
+    ToolCategory, ToolOutput, ToolResultInfo, TurnContext, TurnDirective, TurnInput, Usage,
+    prompt_blocked_text, stop_hook_feedback,
 };
 use crate::model::{
-    ChatMessage, CompletionChunk, CompletionRequest, FinishReason, ImagePart, Role, ToolCallChunk,
-    WireEcho, forget_echoed_reasoning,
+    ChatMessage, CompletionChunk, CompletionRequest, EffortDispatch, FinishReason, ImagePart, Role,
+    ToolCallChunk, WireEcho, forget_echoed_reasoning,
 };
 
 /// How the body of a turn ended, before it becomes a terminal event.
@@ -98,6 +98,8 @@ struct Acc {
     api: Duration,
     requests: u32,
     prompt_tokens: Option<u64>,
+    /// One verdict for the whole tool loop. A later refusal wins over a prior send.
+    effort: EffortDispatch,
     /// Time spent waiting for a locked vault, over the whole turn (all its round trips; the
     /// cap `unlock_wait_max` is read against this total).
     unlock_waited: Duration,
@@ -125,6 +127,7 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
         api: Duration::ZERO,
         requests: 0,
         prompt_tokens: None,
+        effort: EffortDispatch::Unknown,
         unlock_waited: Duration::ZERO,
     };
     let timer = core.limits.turn_timeout_ms.map(|ms| {
@@ -221,6 +224,17 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
             data: budget,
         });
     }
+    // A later tool round can still refuse the effort: only now can a change be
+    // announced without contradicting an ignored notice on this same turn.
+    if let EffortDispatch::Sent(effort) = acc.effort {
+        let changed = std::mem::replace(&mut core.lock().said_reasoning_effort, effort) != effort;
+        if changed {
+            core.emit(AgentEvent::ProviderNotice {
+                kind: "reasoning_effort_applied".to_owned(),
+                data: json!({ "provider": "native", "requested": effort, "applied": null }),
+            });
+        }
+    }
     let terminal = terminal_event(&core, &signal, &model, outcome, &acc);
     core.emit(terminal);
 }
@@ -236,14 +250,48 @@ pub(crate) async fn run_turn(core: Arc<Core>, input: TurnInput, signal: Arc<Turn
 ///
 /// The directive may also ask how hard the model thinks on THIS turn (contract v10):
 /// kept for the requests of the turn alone (`State::turn_reasoning_effort`, reset here
-/// at every turn), unlike the model, which stays active. On an endpoint that cannot
-/// write it (`Capabilities::reasoning_effort` absent) the effort is said with
+/// at every turn), unlike the model, which stays active. Without one the turn takes the
+/// session's (`set_reasoning_effort`, contract v13); a change is said with
+/// `provider_notice { reasoning_effort_applied }`, whose `applied` is `null`: a model
+/// endpoint does not say at which effort it answered. On an endpoint that cannot write it
+/// (`Capabilities::reasoning_effort` absent) the effort is said with
 /// `provider_notice { reasoning_effort_ignored }` and nothing else changes.
 async fn before_turn(core: &Core, signal: &TurnSignal, input_chars: usize) {
-    core.lock().turn_reasoning_effort = None;
-    let Some(hooks) = &core.hooks else {
-        return;
-    };
+    let directive = ask_before_turn(core, signal, input_chars)
+        .await
+        .unwrap_or_default();
+    if let Some(model) = directive
+        .model
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+    {
+        if !core.can_move_to(model) {
+            // The destination and its effort are a single decision. Keeping the current
+            // model also keeps its session effort, not the destination's override.
+            core.emit(AgentEvent::ProviderNotice {
+                kind: "model_change_refused".to_owned(),
+                data: json!({ "model": model, "reason": "cost" }),
+            });
+            settle_effort(core, &TurnDirective::none());
+            return;
+        }
+        if core.apply_model(model).await {
+            core.emit(AgentEvent::ModelChanged {
+                model: model.to_owned(),
+            });
+        }
+    }
+    settle_effort(core, &directive);
+}
+
+/// The directive of the host's `before_turn`; `None` without a hook, or when it does not
+/// answer in time.
+async fn ask_before_turn(
+    core: &Core,
+    signal: &TurnSignal,
+    input_chars: usize,
+) -> Option<TurnDirective> {
+    let hooks = core.hooks.as_ref()?;
     let ctx = {
         let mut state = core.lock();
         let index = state.turn_index;
@@ -255,39 +303,44 @@ async fn before_turn(core: &Core, signal: &TurnSignal, input_chars: usize) {
         ctx.usd_spent = (state.active_cost != CostBasis::Unknown).then_some(state.usd_spent);
         ctx
     };
-    let directive = hook_call(core, signal, "before_turn", hooks.before_turn(&ctx)).await;
-    if let Some(effort) = directive.as_ref().and_then(|d| d.reasoning_effort) {
-        if core.capabilities.reasoning_effort {
-            core.lock().turn_reasoning_effort = Some(effort);
-        } else {
-            core.emit(AgentEvent::ProviderNotice {
-                kind: "reasoning_effort_ignored".to_owned(),
-                data: json!({
-                    "provider": "native",
-                    "reasoning_effort": effort,
-                    "capability": "reasoning_effort",
-                }),
-            });
+    hook_call(core, signal, "before_turn", hooks.before_turn(&ctx)).await
+}
+
+/// Fixes the effort of the turn: the directive's, else the session's, else none.
+fn settle_effort(core: &Core, directive: &TurnDirective) {
+    let asked = directive.reasoning_effort;
+    if directive.omit_reasoning_effort {
+        let omitted = {
+            let mut state = core.lock();
+            state.turn_reasoning_effort = None;
+            state.session_reasoning_effort.or(asked)
+        };
+        if let Some(level) = omitted {
+            say_ignored(core, level);
         }
-    }
-    let Some(model) = directive.and_then(|directive| directive.model) else {
-        return;
-    };
-    if model.trim().is_empty() {
         return;
     }
-    if !core.can_move_to(&model) {
-        // The cap would stop counting the spend: the directive is refused, the model in force
-        // stays, and the host learns why instead of seeing a silent no-op.
-        core.emit(AgentEvent::ProviderNotice {
-            kind: "model_change_refused".to_owned(),
-            data: json!({ "model": model, "reason": "cost" }),
-        });
+    if !core.capabilities.reasoning_effort {
+        if let Some(effort) = asked {
+            say_ignored(core, effort);
+        }
         return;
     }
-    if core.apply_model(&model).await {
-        core.emit(AgentEvent::ModelChanged { model });
-    }
+    let mut state = core.lock();
+    state.turn_reasoning_effort = asked.or(state.session_reasoning_effort);
+}
+
+fn say_ignored(core: &Core, effort: ReasoningEffort) {
+    // Re-announcing a previously used lower effort after a refusal is a change.
+    core.lock().said_reasoning_effort = None;
+    core.emit(AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_ignored".to_owned(),
+        data: json!({
+            "provider": "native",
+            "reasoning_effort": effort,
+            "capability": "reasoning_effort",
+        }),
+    });
 }
 
 fn terminal_event(
@@ -1178,13 +1231,19 @@ async fn model_step(
     let shape = RequestShape::of(core, &request);
     let mut first_chunk: Option<Duration> = None;
     let mut step = Step::default();
-    let opened = tokio::select! {
-        opened = core.endpoint.complete(request) => opened,
+    let (opened, effort) = tokio::select! {
+        opened = core.endpoint.complete_observed(request) => opened,
         () = signal.token.cancelled() => {
             step.interrupted = true;
             return Ok(step);
         },
     };
+    if !matches!(acc.effort, EffortDispatch::Ignored(_)) && effort != EffortDispatch::Unknown {
+        acc.effort = effort;
+        if let EffortDispatch::Ignored(level) = effort {
+            say_ignored(core, level);
+        }
+    }
     let mut stream = opened?;
     // Une requête ÉMISE compte, qu'elle aboutisse ou non : un tour qui a retenté trois fois
     // a fait trois appels au modèle. Compter seulement les tentatives qui vont au bout

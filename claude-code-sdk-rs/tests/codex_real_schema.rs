@@ -265,6 +265,7 @@ fn thread_resume_turn_start_and_interrupt_satisfy_the_real_schema() {
             model: Some("gpt-test".into()),
             approval_policy: Some(ApprovalPolicy::Never),
             sandbox_policy: Some(policy),
+            effort: Some("xhigh".into()),
         };
         must_satisfy("TurnStartParams.json", &serde_json::to_value(turn).unwrap());
     }
@@ -297,6 +298,7 @@ fn image_inputs_satisfy_the_real_app_server_schemas() {
             model: None,
             approval_policy: None,
             sandbox_policy: None,
+            effort: None,
         };
         must_satisfy("TurnStartParams.json", &serde_json::to_value(turn).unwrap());
     }

@@ -275,6 +275,12 @@ fn lifecycle_only_capabilities() -> Capabilities {
     caps
 }
 
+fn model_without_effort() -> ModelInfo {
+    let mut info = ModelInfo::new("model-b");
+    info.supported_efforts = Some(Vec::new());
+    info
+}
+
 fn current_snapshot() -> Value {
     let mut events: BTreeMap<&str, Value> = event_samples()
         .iter()
@@ -350,9 +356,17 @@ fn current_snapshot() -> Value {
             supports_images: Some(false),
             input_modalities: Some(vec!["text".into()]),
             supports_thinking: None,
+            supported_efforts: Some(ReasoningEffort::ALL.to_vec()),
+            default_effort: Some(ReasoningEffort::Medium),
             is_default: true,
             pricing: Some(ModelPrice { input_per_mtok: 0.28, output_per_mtok: 0.42, cache_read_per_mtok: Some(0.028), cache_write_per_mtok: None }),
         },
+        // « The model has none » must not read like « unknown » (both fields absent).
+        "model_info_without_effort": model_without_effort(),
+        "model_info_unknown_effort": ModelInfo::new("model-c"),
+        "reasoning_efforts": ReasoningEffort::ALL,
+        "turn_directive": TurnDirective::reasoning_effort(ReasoningEffort::Xhigh),
+        "turn_directive_without_effort": TurnDirective::model("model-b").without_reasoning_effort(),
         "turn_input": TurnInput::text("hello"),
         // A snapshot entry only: the shape was already part of contract v2 (the
         // registry has always serialised it), the fixture just never froze it.

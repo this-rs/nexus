@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,8 +33,8 @@ use super::quirks::EndpointQuirks;
 use super::sse::SseDecoder;
 use super::wire::{self, PROBE_TOOL, StreamParser};
 use super::{
-    ChatMessage, CompletionChunk, CompletionRequest, CompletionStream, EndpointProbe, FinishReason,
-    ImagePart, ModelEndpoint, ToolSpec,
+    ChatMessage, CompletionChunk, CompletionRequest, CompletionStream, EffortDispatch,
+    EndpointProbe, FinishReason, ImagePart, ModelEndpoint, RefusedEfforts, ToolSpec,
 };
 use crate::agent::credentials::WipedText;
 use crate::agent::{
@@ -143,7 +142,8 @@ pub struct OpenAiEndpoint {
     /// quirk, learned once for the life of the instance, so that no later turn pays a
     /// refused request for it. Learned the same way as the reasoning field name: from
     /// what the server answered, never configured.
-    effort_refused: AtomicBool,
+    /// `xhigh` and `max` (v13) are remembered apart, see [`RefusedEfforts`].
+    effort_refused: RefusedEfforts,
 }
 
 impl std::fmt::Debug for OpenAiEndpoint {
@@ -166,7 +166,7 @@ impl OpenAiEndpoint {
             client: Mutex::new(None),
             probes: Mutex::new(HashMap::new()),
             vision: Mutex::new(HashMap::new()),
-            effort_refused: AtomicBool::new(false),
+            effort_refused: RefusedEfforts::default(),
         }
     }
 
@@ -184,7 +184,7 @@ impl OpenAiEndpoint {
     /// Whether the server refused `reasoning_effort` once (contract v10): from then on
     /// the field is dropped from every request of this instance.
     pub fn reasoning_effort_refused(&self) -> bool {
-        self.effort_refused.load(Ordering::SeqCst)
+        self.effort_refused.all()
     }
 
     async fn prepare(&self) -> Result<(CheckedEndpoint, Client), ProviderError> {
@@ -244,15 +244,14 @@ impl OpenAiEndpoint {
     async fn start(
         &self,
         mut request: CompletionRequest,
-        forced_tool: Option<&str>,
-    ) -> Result<(CompletionStream, SharedField), ProviderError> {
-        if self.reasoning_effort_refused() {
-            request.reasoning_effort = None;
-        }
-        let asked = request
-            .reasoning_effort
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        let requested = request.reasoning_effort;
+        let asked = self
+            .effort_refused
+            .filter(requested)
             .filter(|_| !self.config.quirks.no_reasoning_effort);
-        match self.start_once(request.clone(), forced_tool).await {
+        request.reasoning_effort = asked;
+        let (result, sent) = match self.start_once(request.clone(), None).await {
             Err(ProviderError::InvalidRequest { detail }) if asked.is_some() => {
                 tracing::warn!(
                     instance = %self.config.instance_id,
@@ -261,14 +260,15 @@ impl OpenAiEndpoint {
                     "the endpoint refused the request: retried once without `reasoning_effort`"
                 );
                 request.reasoning_effort = None;
-                let retried = self.start_once(request, forced_tool).await;
+                let retried = self.start_once(request, None).await;
                 if retried.is_ok() || names_reasoning_effort(&detail) {
-                    self.effort_refused.store(true, Ordering::SeqCst);
+                    self.effort_refused.learn(asked);
                 }
-                retried
+                (retried, None)
             },
-            other => other,
-        }
+            other => (other, asked),
+        };
+        EffortDispatch::observed(requested, sent, result.map(|(stream, _)| stream))
     }
 
     async fn start_once(
@@ -357,7 +357,7 @@ impl OpenAiEndpoint {
         );
         request.max_tokens = Some(16);
         request.temperature = Some(0.0);
-        let (mut stream, _field) = match self.start(request, None).await {
+        let (mut stream, _field) = match self.start_once(request, None).await {
             Ok(started) => started,
             Err(error) => return images_refusal(&error).then_some(false),
         };
@@ -395,15 +395,15 @@ impl OpenAiEndpoint {
         request.temperature = Some(0.0);
         let mut forced = force;
         let started = if force {
-            match self.start(request.clone(), Some(PROBE_TOOL)).await {
+            match self.start_once(request.clone(), Some(PROBE_TOOL)).await {
                 Err(ProviderError::InvalidRequest { .. }) => {
                     forced = false;
-                    self.start(request, None).await
+                    self.start_once(request, None).await
                 },
                 other => other,
             }
         } else {
-            self.start(request, None).await
+            self.start_once(request, None).await
         };
         let (mut stream, field) = started.map_err(|error| tools_refusal(error, &no_tools))?;
         let mut called = false;
@@ -559,7 +559,14 @@ impl ModelEndpoint for OpenAiEndpoint {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionStream, ProviderError> {
-        Ok(self.start(request, None).await?.0)
+        self.start(request).await.0
+    }
+
+    async fn complete_observed(
+        &self,
+        request: CompletionRequest,
+    ) -> (Result<CompletionStream, ProviderError>, EffortDispatch) {
+        self.start(request).await
     }
 
     async fn probe(&self, model: &str) -> Result<EndpointProbe, ProviderError> {

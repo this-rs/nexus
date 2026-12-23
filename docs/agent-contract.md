@@ -78,6 +78,10 @@ pub trait AgentSession: Send + Sync {
     /// Annule des outils SANS finir le tour (A6).
     async fn cancel_tools(&self, scope: CancelScope) -> Result<CancelOutcome, ProviderError>;
     async fn set_model(&self, model: &str) -> Result<(), ProviderError>;
+    /// v13 : effort des tours SUIVANTS, collant ; `None` rend la valeur de lancement.
+    /// Défaut : `Unsupported { capability: "reasoning_effort" }`.
+    async fn set_reasoning_effort(&self, effort: Option<ReasoningEffort>)
+        -> Result<(), ProviderError>;
     /// Seul le MODE est modifiable à chaud ; `allow`/`deny` sont figés à l'ouverture.
     async fn set_policy_mode(&self, mode: PolicyMode, native: Option<&str>)
         -> Result<(), ProviderError>;
@@ -101,7 +105,7 @@ Types d'accompagnement :
 |---|---|
 | `ProviderKind` | `claude_code \| native \| codex \| acp \| scripted` (`#[non_exhaustive]`) |
 | `ProviderHealth` | `{ status: ok \| degraded \| unavailable, version: Option<String>, detail: Option<String>, error: Option<ProviderError>, login_hint: Option<String>, checked_at_ms: u64 }` — `login_hint` est la commande à lancer par l'humain (A27), jamais exécutée par PO |
-| `ModelInfo` | `{ id, display_name: Option<String>, context_window: Option<ContextWindow>, supports_tools: Option<bool>, supports_images: Option<bool>, supports_thinking: Option<bool>, is_default: bool, pricing: Option<ModelPrice> }` |
+| `ModelInfo` | `{ id, display_name: Option<String>, context_window: Option<ContextWindow>, supports_tools: Option<bool>, supports_images: Option<bool>, supports_thinking: Option<bool>, is_default: bool, pricing: Option<ModelPrice>, supported_efforts: Option<Vec<ReasoningEffort>>, default_effort: Option<ReasoningEffort> }` — v13 : `supported_efforts` absent = inconnu, `[]` = le modèle n'a pas de réglage d'effort ; les deux ne se confondent jamais |
 | `ModelPrice` | `{ input_per_mtok, output_per_mtok, cache_read_per_mtok: Option, cache_write_per_mtok: Option }` en USD par million de tokens |
 | `TurnInput` | `{ blocks: Vec<InputBlock> }` ; `TurnInput::text(s)` |
 | `InputBlock` | `text { text } \| image { media_type, data_base64 }` — refusées par `Unsupported { capability: "images" }` quand l'image n'est pas activée (`Capabilities.images == false` ; `images_source` distingue refus déclaré et absence de preuve ; pour le natif et Codex, vérifier le modèle ACTIF, §5) |
@@ -194,7 +198,8 @@ pub struct SessionSpec {
                          RequireConsent { subject: String, reason: String } }
   pub struct TurnContext { turn_index: u32, current_model: String, input_chars: usize,
                            context_tokens: Option<u64>, tokens_spent: u64, usd_spent: Option<f64> }
-  pub struct TurnDirective { model: Option<String> }   // TurnDirective::model(m) / ::none()
+  pub struct TurnDirective { model: Option<String>, reasoning_effort: Option<ReasoningEffort>,
+                             omit_reasoning_effort: bool }   // v13 : false si absent
   pub struct CompactionDirective { model: Option<String> }   // v8 : CompactionDirective::model(m) / ::none()
   ```
   **`RequireConsent` (N23b)** : le hook ne décide pas à la place d'un humain : il nomme le **sujet** de
@@ -223,7 +228,7 @@ pub struct SessionSpec {
   **Effort de raisonnement (contrat v10)** : la même directive peut porter `reasoning_effort: low | medium |
   high` (`TurnDirective::with_reasoning_effort`, `ReasoningEffort`, serde `snake_case`) : combien le modèle
   doit réfléchir sur CE tour. À la différence du modèle, qui reste actif pour les tours suivants, l'effort
-  vaut pour le tour demandé et rien après : une directive qui n'en dit rien envoie la `thinking` configurée de
+  vaut pour le tour demandé et rien après : sans effort de session, une directive muette envoie la `thinking` de
   l'instance, octet pour octet comme avant. Honoré seulement si `Capabilities::reasoning_effort` ; sinon dit
   par `provider_notice { kind: "reasoning_effort_ignored", data: { provider, reasoning_effort, capability:
   "reasoning_effort" } }` et le tour court tel quel, jamais une erreur. Natif : Messages API →
@@ -234,6 +239,51 @@ pub struct SessionSpec {
   Anthropic : qui nomme `thinking` / `budget_tokens`) est redemandé UNE fois sans elle et s'en souvient pour
   la vie de l'instance (quirk verrouillé, comme le nom du champ de raisonnement) : le tour n'échoue jamais
   pour un réglage que l'hôte a seulement demandé.
+  **Effort en cours de conversation (contrat v13)** : `ReasoningEffort` a cinq niveaux ordonnés, `low |
+  medium | high | xhigh | max`. `AgentSession::set_reasoning_effort(Option<_>)` pose l'effort de la SESSION :
+  il vaut dès le tour suivant et jusqu'au prochain appel. L'ordre de décision d'un tour est directive de ce
+  tour, sinon effort de la session, sinon valeur de lancement ; une directive est donc défaite au tour d'après.
+  Pour un modèle qui ne prend aucun effort, `TurnDirective::model(m).without_reasoning_effort()`
+  pose `omit_reasoning_effort: true` (omis si faux). Cette omission explicite prime même si le fil porte
+  aussi un niveau. Elle rétablit le réglage de lancement si nécessaire (Claude Code) ou n'envoie aucune
+  surcharge (natif). Si elle écarte un effort de session, le tour le dit une seule fois par
+  `reasoning_effort_ignored`, sans annoncer le rétablissement par `reasoning_effort_applied`. Le choix de
+  session subsiste pour le tour suivant. `with_reasoning_effort(level)` annule l'omission sur la directive.
+  Si le plafond de coût natif refuse le modèle, son effort ou son omission sont refusés avec lui :
+  le modèle courant garde le choix de session.
+  Un changement est dit une fois, en tête du tour, par `provider_notice { kind: "reasoning_effort_applied",
+  data: { provider, requested, applied } }` : `requested` est `null` au retour à la valeur de lancement ;
+  `applied` est le niveau RELU auprès du moteur, `null` quand le moteur ne le dit pas. Ce qui n'a pas pris est
+  dit par `reasoning_effort_ignored` et le tour court. Un hôte qui ne demande rien n'écrit rien de plus sur le
+  fil. Par provider :
+  - **Claude Code** : `apply_flag_settings { effortLevel }` puis `get_settings` (§15.8, §15.9), écrits avant
+    l'entrée du tour et seulement si la valeur change. Mesuré sur le CLI 2.1.347 (requêtes de contrôle seules) :
+    chaque réponse vient en quelques millisecondes ; un niveau inconnu répond `success` sans rien changer et
+    `CLAUDE_CODE_EFFORT_LEVEL` l'emporte, d'où la relecture ; `effortLevel: null` rend le défaut du MODÈLE et
+    non la valeur de lancement, d'où une lecture de celle-ci avant le premier changement. L'attente est bornée
+    (2 s, puis 250 ms tant que le CLI se tait). CLI trop ancien, erreur, silence, ou modèle sans effort (Haiku
+    4.5 relit `null`) → `reasoning_effort_ignored`. Sans niveau explicite au lancement, une lecture initiale
+    impossible interdit toute écriture ; si seule la comparaison avec le défaut échoue, le niveau initial lu
+    reste la valeur à rétablir. Un arrêt pendant le réglage termine le tour localement, sans envoyer le prompt.
+    Un envoi abandonné libère sa réservation et le tour suivant corrige tout réglage déjà parti.
+  - **Codex** : `turn/start.effort` (schéma 0.174.0, aucun vrai tour joué), collant côté serveur et sans valeur
+    « défaut » : le retour réécrit le niveau de lancement (`thread/start` → `reasoningEffort`), sinon le défaut
+    que `model/list` donne au modèle. `applied` est toujours `null`. Un `turn/start` refusé avec un effort est
+    redemandé une fois sans lui. Dans ce cas, une seule notice `reasoning_effort_ignored` ouvre le flux du
+    tour, même si sa notification de fin a précédé la réponse. `before_turn` n'y est toujours pas appelé :
+    seul `set_reasoning_effort` agit.
+    Après une reprise, la valeur de lancement est le dernier effort laissé sur le fil.
+  - **Natif** : Messages API → `xhigh` = 32 000 et `max` = 62 000 jetons de réflexion ; OpenAI-compatible →
+    `"xhigh"` / `"max"` tels quels. Sur les deux API, un HTTP 400 avec effort déclenche un seul nouvel
+    essai sans surcharge. L’instance retient le refus si cet essai ouvre le flux ou si l’erreur nomme
+    le champ. Un refus de `xhigh` ou `max` ne ferme que les niveaux à partir de celui-là ; celui de
+    `low`, `medium` ou `high` ferme tous les niveaux. La capacité de session reste figée. L’endpoint
+    rapporte le retrait sur la requête concernée (`ModelEndpoint::complete_observed`) : le premier
+    repli et chaque tour qui redemande un niveau écarté donnent **une** notice `reasoning_effort_ignored`
+    par tour, jamais `reasoning_effort_applied` sur ce même tour. Exception à l’annonce en tête de tour :
+    un appel après un outil peut encore être refusé, donc un changement envoyé sans retrait est annoncé
+    juste avant l’événement terminal. `applied` est toujours `null` : envoyer ne prouve pas l’application.
+  - **ACP** : `Unsupported`.
   **`compaction_directive` (contrat v8, N-C1)** : un hook VOISIN de `before_compaction`, appelé juste
   après lui, avec le même `CompactionInfo` (automatique ou manuelle). Sa directive peut nommer le modèle
   qui ÉCRIT LE RÉSUMÉ — un modèle du **même** provider, pour ce résumé seulement : le modèle de la session
@@ -375,7 +425,7 @@ puis affectation des champs.
 | `tools` | `bool` | `open()` avec `mcp_servers` non vide ou préflight d'outil → `ModelNoTools` |
 | `context_window` | `Option<{ value: u64, source: reported \| catalog \| configured \| probed \| assumed }>` | `None` : budget en tokens impossible → run budgété refusé (A21) ; jamais de 200000 implicite |
 | `set_model_live` | `bool` | `set_model` → `Unsupported { capability: "set_model_live" }` ; une directive `before_turn` → `provider_notice { model_directive_ignored }` ; modèle verrouillé dans l'UI. Présent : le modèle ACTIF (après `set_model` ou directive) gouverne la fenêtre de compaction et la base de coût du tour ; `capabilities()` reste l'instantané d'ouverture (A4) |
-| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur (Claude Code : l'effort du CLI est un réglage de lancement, aucune requête de contrôle ne le déplace ; Codex et ACP : `hooks = none`, `before_turn` jamais appelé — l'effort de Codex se règle au lancement du tour). Présent : l'effort est appliqué aux requêtes de CE tour (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible), jamais au suivant ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
+| `reasoning_effort` | `bool` | v10 : un `TurnDirective::reasoning_effort` est dit par `provider_notice { reasoning_effort_ignored }` et le tour court comme il l'aurait fait, sans erreur et `set_reasoning_effort` rend `Unsupported` (ACP ; natif sur un endpoint non piloté par ce champ). Claude Code et Codex, sur un modèle connu sans effort, gardent la valeur pour un modèle suivant et disent `reasoning_effort_ignored`. Présent : l'effort de la session (v13) ou de la directive est appliqué aux tours concernés (natif : budget `thinking` Anthropic, `reasoning_effort` OpenAI-compatible ; Claude Code : `apply_flag_settings` ; Codex : `turn/start.effort`) ; un endpoint qui le refuse est redemandé une fois sans et s'en souvient |
 | `native_question` | `bool` | Aucun `question` natif ; le backend synthétise `ask_user_question` et répond par un tour utilisateur (A45) ; `answer_question` → `Unsupported` |
 | `images_source` | `unknown \| adapter \| catalog \| reported \| configured \| probed` | v11 : provenance du booléen `images`, défaut `unknown` pour les anciens instantanés ; inconnu ne constitue pas un refus du modèle ; déclaration catalogue/handshake ne constitue pas une mesure visuelle |
 | `tool_cancel` | `bool` | `cancel_tools` → `Unsupported { capability: "tool_cancel" }` ; seul `interrupt` reste |
@@ -434,7 +484,7 @@ sur un provider, aucune forme sérialisée ne bouge : `CONTRACT_VERSION` reste 5
 | tools | oui | selon modèle (sonde) | oui | oui |
 | context_window | reported | configured / probed | configured | None |
 | set_model_live | oui (`set_model` de contrôle ; `before_turn` → `set_model` écrit avant l'entrée du tour) | oui (entre deux tours ; `before_turn` appliqué au tour qui commence, fenêtre et coût du modèle actif) | oui (par tour ; hooks `none` : `before_turn` jamais appelé) | non (directive → `model_directive_ignored` si les hooks étaient honorés ; ils ne le sont pas) |
-| reasoning_effort | non (réglage de lancement du CLI : directive → `reasoning_effort_ignored`) | oui si l'endpoint l'écrit (`ModelEndpoint::applies_reasoning_effort` : Anthropic oui, OpenAI-compatible oui sauf `no_reasoning_effort` — préréglage `deepseek` : non, notice) ; pour ce tour seulement | non (hooks `command` : `before_turn` jamais appelé) | non (hooks `none`) |
+| reasoning_effort | oui (v13 : `apply_flag_settings` entre deux tours, relu par `get_settings`) ; non pour un modèle connu sans effort | oui si l'endpoint l'écrit (`ModelEndpoint::applies_reasoning_effort` : Anthropic oui, OpenAI-compatible oui sauf `no_reasoning_effort` — préréglage `deepseek` : non, notice) | oui (v13 : `turn/start.effort`, par `set_reasoning_effort` seulement — hooks `command`, `before_turn` jamais appelé) ; non pour un modèle listé sans effort | non (hooks `none`, `set_reasoning_effort` → `Unsupported`) |
 | native_question | oui (`AskUserQuestion`) | oui si `NativeConfig::ask_user_question` et modèle à outils (`AskUserQuestion` du harnais, `reply: turn`) | non (expérimental) | non |
 | tool_cancel | oui (par PID, dans l'adaptateur ; Unix et local seulement : par SSH ou hors Unix, non, et `cancel_tools` → `Unsupported { tool_cancel }`) | oui (jeton d'annulation) | non | non |
 | background_tasks | oui | oui quand la session a le `Bash` de son serveur `nexus` (`nexus-tools` ; `capabilities(modèle)` : `default_tools` configuré et modèle à outils) | non | non |
@@ -1412,6 +1462,8 @@ de `serde_json` sans `preserve_order` (alphabétique).
 | 15.5 | `interrupt()` | `{"request":{"subtype":"interrupt"},"request_id":U,"type":"control_request"}` (forme de `InteractiveClient::build_interrupt_json`, réutilisée telle quelle ; le `subtype` est celui que le CLI 2.1.3xx attend — la forme sans lui, écrite ici jusqu au 24/11/2026, ne venait d aucune mesure) |
 | 15.6 | clôture `AskUserQuestion` | forme 15.2 (`deny`) avec `message` = `QUESTION_POSED_MESSAGE`, puis `interrupt` (15.5, `turn_only`) qui termine le tour. Un `allow` sans `answers` donne « The user did not answer the questions » et le modèle abandonne ; le refus seul laisse le CLI rappeler le modèle, qui continue un moment (ce que l'utilisateur observe) : d'où l'interruption. Cette interruption est CELLE DE L'ADAPTATEUR : le `result` qu'elle provoque (`error_during_execution`, `is_error: false`) est rapporté `completed` (voir la table `subtype` → `stop_reason`), jamais `interrupted` — un hôte qui lit `interrupted` comme « quelqu'un a arrêté le tour » ferme la question qu'il vient de recevoir |
 | 15.7 | réponse de hook | `build_hook_response_json(request_id, result)` (existant, déplacé sans changement) |
+| 15.8 | `apply_effort(level)` (v13) | `{"request":{"settings":{"effortLevel":L},"subtype":"apply_flag_settings"},"request_id":U,"type":"control_request"}` — `L` = niveau, ou `null` pour le défaut du modèle |
+| 15.9 | `get_settings()` (v13) | `{"request":{"subtype":"get_settings"},"request_id":U,"type":"control_request"}` ; le niveau en vigueur est à `response.response.applied.effort` |
 
 Non reproduit : la forme du relais NATS `{"type":"control_response","response":{"allow":<bool>}}`
 (sans `request_id` ni `behavior`). Le relais devient un appel à `answer_permission` sur
@@ -1513,6 +1565,12 @@ Ces preuves ne mesurent ni Windows, ni SSH, ni le raccordement du backend.
   partielle où le champ est présent, en plus des exemples historiques où il est omis : son
   omission dans tous les exemples ne doit pas laisser sa forme interne sans garde de contrat.
   v11 reste conservé, déjà publié et épinglé par le backend ; le lot hooks ne le réécrit pas.
+  **v13** = v12 + les niveaux `xhigh` et `max` de `ReasoningEffort`, `ModelInfo::supported_efforts` et
+  `ModelInfo::default_effort` (optionnels, omis quand inconnus), la méthode à défaut
+  `AgentSession::set_reasoning_effort`, `TurnDirective::omit_reasoning_effort` (optionnel sur le fil)
+  et la notice `reasoning_effort_applied`. Scénario de conformité
+  `changement_effort` (27 scénarios). Claude Code et Codex déclarent `reasoning_effort`. Le golden v12, publié,
+  n'est pas réécrit.
   Le fichier
   `tests/snapshots/agent_contract_v2.json` est conservé : le backend et le frontend, tant qu'ils sont en
   v2, le copient comme fixture.

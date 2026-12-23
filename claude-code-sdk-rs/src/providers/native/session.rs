@@ -142,6 +142,12 @@ pub(crate) struct State {
     /// reset by the next one. Unlike `model`, never carried over: a directive that says
     /// nothing sends the endpoint's configured thinking.
     pub(crate) turn_reasoning_effort: Option<ReasoningEffort>,
+    /// The sticky effort of the session (`set_reasoning_effort`, contract v13): what a
+    /// turn takes when its directive asks none.
+    pub(crate) session_reasoning_effort: Option<ReasoningEffort>,
+    /// The effort last said with `reasoning_effort_applied`: a turn that keeps it says
+    /// nothing.
+    pub(crate) said_reasoning_effort: Option<ReasoningEffort>,
     /// The committed conversation.
     pub(crate) messages: Vec<ChatMessage>,
     /// Tokens and USD spent by the session so far (budgets).
@@ -286,6 +292,8 @@ impl Core {
             active_images: parts.capabilities.images,
             turn_index: 0,
             turn_reasoning_effort: None,
+            session_reasoning_effort: None,
+            said_reasoning_effort: None,
             messages: parts.messages,
             tokens_spent: 0,
             usd_spent: 0.0,
@@ -764,6 +772,20 @@ impl AgentSession for NativeSession {
             return Err(ProviderError::unsupported("cost"));
         }
         self.core.apply_model(model).await;
+        Ok(())
+    }
+
+    /// Kept for the requests of the next turns; the endpoint that cannot write an effort
+    /// is `Unsupported`, as its capability says.
+    async fn set_reasoning_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), ProviderError> {
+        self.core.usable()?;
+        if !self.capabilities.reasoning_effort {
+            return Err(ProviderError::unsupported("reasoning_effort"));
+        }
+        self.core.lock().session_reasoning_effort = effort;
         Ok(())
     }
 

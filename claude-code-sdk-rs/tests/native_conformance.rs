@@ -510,6 +510,8 @@ async fn check_conformance(route: Route) {
         Scenario::AnnulationTache,
         Scenario::MessageImages,
         Scenario::SousAgent,
+        // The preset of this fake (`deepseek`) is not steered by an effort.
+        Scenario::ChangementEffort,
     ] {
         assert_eq!(
             report.outcome(absent),

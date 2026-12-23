@@ -25,6 +25,7 @@
 
 pub mod cancel;
 pub mod control;
+mod effort;
 pub mod error_map;
 pub mod input;
 pub mod map_events;

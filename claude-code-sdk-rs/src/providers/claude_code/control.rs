@@ -114,6 +114,49 @@ pub fn set_model(model: &str) -> String {
     .to_string()
 }
 
+fn numbered_request(request: Value) -> (String, String) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let line = json!({ "type": "control_request", "request_id": id, "request": request });
+    (id, line.to_string())
+}
+
+/// §15.8 — sets the reasoning effort of the CLI from its next request on. `effort` is a
+/// level, or `null` for the model's default (NOT what the CLI was launched with).
+/// Returns the identifier its answer will carry, and the line.
+pub fn apply_effort(effort: &Value) -> (String, String) {
+    numbered_request(json!({
+        "subtype": "apply_flag_settings",
+        "settings": { "effortLevel": effort },
+    }))
+}
+
+/// §15.9 — asks the CLI for its settings; the effort in force is at
+/// `response.response.applied.effort` of the answer. Returns the identifier its answer
+/// will carry, and the line.
+pub fn get_settings() -> (String, String) {
+    numbered_request(json!({ "subtype": "get_settings" }))
+}
+
+/// The answer the CLI gives to one of our own requests: the identifier of the request and
+/// the `response` object (`subtype`, then `response` or `error`). `None` for any other
+/// message.
+pub fn parse_response(message: &Value) -> Option<(&str, &Value)> {
+    if message.get("type").and_then(Value::as_str) != Some("control_response") {
+        return None;
+    }
+    let response = message.get("response")?;
+    let id = response
+        .get("request_id")
+        .or_else(|| response.get("requestId"))?
+        .as_str()?;
+    Some((id, response))
+}
+
+/// Whether an answer ([`parse_response`]) is a success.
+pub(super) fn is_success(response: &Value) -> bool {
+    response.get("subtype").and_then(Value::as_str) == Some("success")
+}
+
 /// §15.5 — interrupts the running turn. The shape is
 /// [`InteractiveClient::build_interrupt_json`]'s, reused as is.
 pub fn interrupt() -> String {
@@ -283,6 +326,36 @@ mod tests {
         assert_eq!(
             mask_uuid(&set_model("claude-opus-4")),
             r#"{"request":{"model":"claude-opus-4","subtype":"set_model"},"request_id":"<uuid>","type":"control_request"}"#
+        );
+    }
+
+    #[test]
+    fn the_effort_requests_are_byte_for_byte_the_documented_shapes() {
+        let (id, line) = apply_effort(&json!("xhigh"));
+        assert!(line.contains(&id));
+        assert_eq!(
+            mask_uuid(&line),
+            r#"{"request":{"settings":{"effortLevel":"xhigh"},"subtype":"apply_flag_settings"},"request_id":"<uuid>","type":"control_request"}"#
+        );
+        assert_eq!(
+            mask_uuid(&apply_effort(&Value::Null).1),
+            r#"{"request":{"settings":{"effortLevel":null},"subtype":"apply_flag_settings"},"request_id":"<uuid>","type":"control_request"}"#
+        );
+        let (id, line) = get_settings();
+        assert_eq!(
+            mask_uuid(&line),
+            r#"{"request":{"subtype":"get_settings"},"request_id":"<uuid>","type":"control_request"}"#
+        );
+        let answer = json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": id, "response": {}},
+        });
+        let (answered, response) = parse_response(&answer).unwrap();
+        assert_eq!(answered, id);
+        assert!(is_success(response));
+        assert_eq!(
+            parse_response(&json!({"type": "control_request", "request_id": id})),
+            None
         );
     }
 
